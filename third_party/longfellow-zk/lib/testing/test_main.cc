@@ -25,9 +25,49 @@
 //
 #include <benchmark/benchmark.h>
 #include <gtest/gtest.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <mach/mach.h>
+#endif
+
+// Writes the peak memory of this process (bytes) to $PQ_PEAK_OUT, if set (not
+// upstream): on a phone no other process can measure it. The peak memory
+// footprint on Apple systems, the maximum resident set size elsewhere.
+// Returns false on error.
+static bool WritePeak() {
+  const char *path = getenv("PQ_PEAK_OUT");
+  if (path == nullptr) return true;
+#if defined(__APPLE__)
+  task_vm_info_data_t info;
+  mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO,
+                reinterpret_cast<task_info_t>(&info), &n) != KERN_SUCCESS ||
+      n < TASK_VM_INFO_REV3_COUNT) {
+    return false;
+  }
+  const long long peak = info.ledger_phys_footprint_peak;
+#else
+  struct rusage usage;
+  if (getrusage(RUSAGE_SELF, &usage) != 0) return false;
+  const long long peak = static_cast<long long>(usage.ru_maxrss) * 1024;  // KiB
+#endif
+  FILE *f = fopen(path, "w");
+  if (f == nullptr) return false;
+  const bool written = fprintf(f, "%lld\n", peak) > 0;
+  return fclose(f) == 0 && written;
+}
+
+#if defined(__APPLE__) && TARGET_OS_IOS
+// On iOS, main() is in ios_app.m (not upstream).
+extern "C" int ProofsAppMain(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
   ::testing::InitGoogleTest(&argc, argv);
     
   // Hack: run benchmarks only if --benchmark_filter is
@@ -44,7 +84,8 @@ int main(int argc, char **argv) {
     // By default run no benchmarks
     benchmark::Initialize(&argc, argv);
     // Fails if the filter matches no benchmark.
-    return benchmark::RunSpecifiedBenchmarks() == 0;
+    const size_t ran = benchmark::RunSpecifiedBenchmarks();
+    return ran == 0 || !WritePeak();
   }
 
   return RUN_ALL_TESTS();

@@ -79,6 +79,7 @@ also reads its environment variable:
 | `BENCH_METRIC` | `--metric` | `both` | `--verbose` timing column |
 | `BENCH_WARMUP` | — | on | `0`/`false`/`no` skips the discarded repetition |
 | `PQ_CIRCUIT_CACHE` | — | `.work/standard/pq-circuits` | Compiled circuits of the post-quantum proofs: the warm-up stores them, the measured run loads them. Trusted, so the directory must belong to the user and not be writable by others (created with mode 0700) |
+| `PQ_PEAK_OUT` | — | unset | File to which a benchmark program writes its peak memory in bytes (footprint on Apple systems, maximum resident set size elsewhere); the phone scripts use it |
 | `CLEAN` | `--clean` | off | Empty the output directory first |
 | `REVOC_LOG2_LIST` / `REVOC_LOG2` | `--revoc-log2` | `12,16,20,24` | Revocation population scales; `REVOC_LOG2_LIST` takes precedence |
 | `TOTAL_ATTRS` | `--total-attrs` / `--attr` | `8,16,32,64` | merkle-vs-flat: credential sizes \(n\) |

@@ -32,8 +32,14 @@ in its own container under each profile:
 Before each run it waits until the 1-minute load average is 10 or less (at
 most 20 min, then it stops).
 
+--from FILE prints the table of runs saved as JSON, one column group per file,
+named by the file stem: tools/run_android.py and tools/run_ios.py measure on a
+phone and save such a file. A proof the phone could not run (for example, out
+of memory) shows "failed".
+
   python3 tools/benchmark_pq_table.py
   python3 tools/benchmark_pq_table.py --where docker --profile mobile
+  python3 tools/benchmark_pq_table.py --from .work/pqtable/android.json
 """
 
 from __future__ import annotations
@@ -111,7 +117,7 @@ def gbench(args: list[str], env: dict[str, str]) -> tuple[list[dict], int]:
         code = os.waitstatus_to_exitcode(status)
         if code != 0:
             sys.exit(f"Failed ({code}): {' '.join(argv)}")
-        rows = json.loads(out.read_text())["benchmarks"]
+        rows = report_rows(out.read_text())
         if sys.platform == "darwin":
             peaks = [line.split()[0] for line in timing.read_text().splitlines()
                      if line.strip().endswith(FOOTPRINT)]
@@ -120,7 +126,27 @@ def gbench(args: list[str], env: dict[str, str]) -> tuple[list[dict], int]:
             peak = int(peaks[0])
         else:
             peak = usage.ru_maxrss * 1024  # KiB on Linux
-    return [r for r in rows if "aggregate_name" not in r], peak
+    return rows, peak
+
+
+def report_rows(report: str) -> list[dict]:
+    """The repetitions of a Google Benchmark JSON report, without the aggregates."""
+    return [r for r in json.loads(report)["benchmarks"] if "aggregate_name" not in r]
+
+
+def summarize(rows: list[dict], reps: int, peak: int, compile_peak: int, measure: str,
+              what: str) -> dict:
+    """The measurement of one proof from its measured rows and the two peaks (bytes)."""
+    if len(rows) != reps:
+        sys.exit(f"{what}: {len(rows)} rows, expected {reps}")
+    return {
+        "prove_s": [r["prove_ns"] / 1e9 for r in rows],
+        "verify_s": [r["verify_ns"] / 1e9 for r in rows],
+        "proof_bytes": [r["proof_bytes"] for r in rows],
+        "peak_bytes": peak,
+        "compile_peak_bytes": compile_peak,
+        "peak_measure": measure,
+    }
 
 
 def measure(program: str, filter_: str, reps: int) -> dict:
@@ -132,16 +158,7 @@ def measure(program: str, filter_: str, reps: int) -> dict:
         env = {**os.environ, "PQ_CIRCUIT_CACHE": cache}
         _, compile_peak = gbench([*base, "--benchmark_repetitions=1"], env)
         rows, peak = gbench([*base, f"--benchmark_repetitions={reps}"], env)
-    if len(rows) != reps:
-        sys.exit(f"{program} {filter_}: {len(rows)} rows, expected {reps}")
-    return {
-        "prove_s": [r["prove_ns"] / 1e9 for r in rows],
-        "verify_s": [r["verify_ns"] / 1e9 for r in rows],
-        "proof_bytes": [r["proof_bytes"] for r in rows],
-        "peak_bytes": peak,
-        "compile_peak_bytes": compile_peak,
-        "peak_measure": peak_measure(),
-    }
+    return summarize(rows, reps, peak, compile_peak, peak_measure(), f"{program} {filter_}")
 
 
 def build_local() -> None:
@@ -187,7 +204,10 @@ def run_docker(reps: int, profile: str) -> dict:
 
 
 def table(runs: dict[str, dict]) -> str:
-    """The Markdown table, one column group per environment, and the memory measures."""
+    """The Markdown table, one column group per environment, and the memory measures.
+
+    A measurement that is None (the proof failed on a phone) shows "failed".
+    """
     prefix = (lambda env: f"{env} ") if len(runs) > 1 else (lambda env: "")
     head = ["Scheme", "Category", "Variant", "Proof (MB)"]
     for env in runs:
@@ -196,13 +216,17 @@ def table(runs: dict[str, dict]) -> str:
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for name, category, *_ in SCHEMES:
         for variant in VARIANTS:
-            sizes = [b for run in runs.values()
+            sizes = [b for run in runs.values() if run["proofs"][name][variant]
                      for b in run["proofs"][name][variant]["proof_bytes"]]
-            row = [name, str(category), variant, f"{statistics.mean(sizes) / 1e6:.2f}"]
+            row = [name, str(category), variant,
+                   f"{statistics.mean(sizes) / 1e6:.2f}" if sizes else "failed"]
             for run in runs.values():
                 m = run["proofs"][name][variant]
                 sign = (f"{statistics.median(run['sign_ms'][name]):.2f}"
                         if variant == "signature" else "")
+                if m is None:
+                    row += [sign, *["failed"] * 4]
+                    continue
                 row += [sign, f"{statistics.mean(m['prove_s']):.2f}",
                         f"{statistics.mean(m['verify_s']):.2f}",
                         f"{m['peak_bytes'] / 2**20:.0f}",
@@ -210,8 +234,9 @@ def table(runs: dict[str, dict]) -> str:
             lines.append("| " + " | ".join(row) + " |")
     lines.append("")
     for env, run in runs.items():
-        measures = {m["peak_measure"] for v in run["proofs"].values() for m in v.values()}
-        lines.append(f"{env}: peak memory is the {', '.join(sorted(measures))}.")
+        measures = {m["peak_measure"] for v in run["proofs"].values() for m in v.values() if m}
+        if measures:
+            lines.append(f"{env}: peak memory is the {', '.join(sorted(measures))}.")
     return "\n".join(lines)
 
 
@@ -227,6 +252,8 @@ def main() -> None:
                         help="measured repetitions per proof and timed signatures (default 10)")
     parser.add_argument("--skip-build", action="store_true",
                         help="reuse the existing build or Docker image")
+    parser.add_argument("--from", dest="saved", action="append", type=Path, metavar="FILE",
+                        help="print the table of a saved run (repeatable); measures nothing")
     # Inside a container: measure one proof and print it as JSON.
     parser.add_argument("--inner", nargs=2, metavar=("PROGRAM", "FILTER"),
                         help=argparse.SUPPRESS)
@@ -238,6 +265,9 @@ def main() -> None:
         return
     if args.profile and args.where != "docker":
         sys.exit("--profile applies to --where docker only")
+    if args.saved:
+        print(table({f.stem: json.loads(f.read_text()) for f in args.saved}))
+        return
     # stdout carries only the table: all other output, also of child processes, goes to stderr.
     table_out = os.fdopen(os.dup(1), "w")
     os.dup2(2, 1)

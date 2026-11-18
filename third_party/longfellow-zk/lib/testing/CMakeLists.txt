@@ -12,5 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_library(testing_main test_main.cc)
+if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    # main() of the apps, around the one of test_main.cc (not upstream).
+    enable_language(OBJC)
+    add_library(testing_main test_main.cc ios_app.m)
+    target_link_libraries(testing_main "-framework UIKit" "-framework Foundation" objc)
+else()
+    add_library(testing_main test_main.cc)
+endif()
 

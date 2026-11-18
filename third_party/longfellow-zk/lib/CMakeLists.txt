@@ -21,13 +21,21 @@ if (CMAKE_HOST_SYSTEM_NAME MATCHES "Darwin" AND NOT CMAKE_SYSTEM_NAME STREQUAL "
   link_directories("/opt/homebrew/lib")
   include_directories("/opt/homebrew/include")
 elseif (CMAKE_SYSTEM_NAME STREQUAL "iOS")
-  include_directories("${CMAKE_CURRENT_SOURCE_DIR}/../deps-ios/include")
-  link_directories("${CMAKE_CURRENT_SOURCE_DIR}/../deps-ios/lib")
+  # The dependencies of ios.sh, if built (tools/run_ios.py passes its own;
+  # not upstream).
+  if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../deps-ios")
+    include_directories("${CMAKE_CURRENT_SOURCE_DIR}/../deps-ios/include")
+    link_directories("${CMAKE_CURRENT_SOURCE_DIR}/../deps-ios/lib")
+  endif()
   set(CMAKE_XCODE_GENERATE_SCHEME ON)
   set(CMAKE_XCODE_SCHEME_BUILD_CONFIGURATION "Release")
 elseif (CMAKE_SYSTEM_NAME STREQUAL "Android")
-  include_directories("${CMAKE_CURRENT_SOURCE_DIR}/../deps-android/include")
-  link_directories("${CMAKE_CURRENT_SOURCE_DIR}/../deps-android/lib")
+  # The dependencies of android.sh, if built (tools/run_android.py passes its
+  # own; not upstream).
+  if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../deps-android")
+    include_directories("${CMAKE_CURRENT_SOURCE_DIR}/../deps-android/include")
+    link_directories("${CMAKE_CURRENT_SOURCE_DIR}/../deps-android/lib")
+  endif()
 endif()
 
 

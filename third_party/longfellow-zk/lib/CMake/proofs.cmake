@@ -42,13 +42,20 @@ macro(proofs_add_testing_libraries PROG)
     endif()
 endmacro()
 
+# Bundle ID of an iOS app: <prefix>.<program>, "_" replaced by "-".
+set(PROOFS_IOS_BUNDLE_PREFIX "com.example.longfellow" CACHE STRING
+    "Bundle ID prefix of the iOS apps")
+
 # add_executable(PROG sources...), as an app bundle on iOS.
 macro(proofs_add_executable PROG)
     if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
         add_executable(${PROG} MACOSX_BUNDLE ${ARGN})
+        string(REPLACE "_" "-" _proofs_bundle_name "${PROG}")
         set_target_properties(${PROG} PROPERTIES
-            MACOSX_BUNDLE_GUI_IDENTIFIER "com.example.longfellow"
+            MACOSX_BUNDLE_GUI_IDENTIFIER "${PROOFS_IOS_BUNDLE_PREFIX}.${_proofs_bundle_name}"
+            XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${PROOFS_IOS_BUNDLE_PREFIX}.${_proofs_bundle_name}"
             MACOSX_BUNDLE_BUNDLE_NAME "${PROG}"
+            MACOSX_BUNDLE_INFO_PLIST "${proofs_SOURCE_DIR}/testing/ios_app.plist.in"
             XCODE_SCHEME_BUILD_CONFIGURATION "Release"
             XCODE_SCHEME_ARGUMENTS "--benchmark_filter=BM*")
     else()

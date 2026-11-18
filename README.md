@@ -114,7 +114,10 @@ credential proof without and with CFT of all six post-quantum signatures,
 plus native signing, and prints one Markdown table (proof size, sign, prove,
 verify, peak memory with circuits loaded, peak memory when compiling them). `--where local` (default) runs natively; `--where docker`
 runs each proof in its own container under the mobile (2 CPUs, 4 GB) and
-server (8 CPUs, 16 GB) profiles.
+server (8 CPUs, 16 GB) profiles. `tools/run_android.py` (adb, Android NDK) and
+`tools/run_ios.py --team ID` (Xcode, `devicectl`) measure the same proofs on a
+connected phone and save the run to `.work/pqtable/<name>.json`;
+`tools/benchmark_pq_table.py --from FILE` prints its table.
 
 ## Conventions
 
