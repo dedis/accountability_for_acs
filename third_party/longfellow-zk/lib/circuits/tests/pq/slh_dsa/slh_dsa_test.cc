@@ -47,7 +47,7 @@ void CheckExample(const Example& ex, size_t want_copies) {
   const Plan<P> one(Val::konst(ex.pk.data(), P::n),
                     Val::konst(ex.pk.data() + P::n, P::n), ex.ctx,
                     Val::free(ex.msg.data(), ex.msg.size()), ex.sig,
-                    /*sig_public=*/false, /*one_block=*/true);
+                    /*one_block=*/true);
   EXPECT_TRUE(one.native_ok);
   EXPECT_EQ(one.copies.size(), want_copies);
   CheckLinks(one);
@@ -66,6 +66,9 @@ void CheckExample(const Example& ex, size_t want_copies) {
   EXPECT_FALSE((Plan<P>(ex.pk, ctx, ex.msg, ex.sig).native_ok));
   std::vector<uint8_t> pk = ex.pk;
   pk[0] ^= 1;
+  EXPECT_FALSE((Plan<P>(pk, ex.ctx, ex.msg, ex.sig).native_ok));
+  pk = ex.pk;
+  pk[P::n] ^= 1;  // flip PK.root
   EXPECT_FALSE((Plan<P>(pk, ex.ctx, ex.msg, ex.sig).native_ok));
 
   // Wrong lengths do not verify (FIPS 205 Alg. 24), without aborting.

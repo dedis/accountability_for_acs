@@ -38,7 +38,6 @@ using Field = GF2_128<>;
 using Elt = Field::Elt;
 using RSFactory = LCH14ReedSolomonFactory<Field>;
 using Extra = ZkCommon<Field>::ExtraConstraints;
-using Llc = LigeroLinearConstraint<Field>;
 
 constexpr size_t kRate = 4;
 constexpr size_t kQueries = 128;
@@ -46,6 +45,19 @@ constexpr size_t kQueries = 128;
 constexpr size_t kX = 9, kY = 17, kInputs = 25;
 
 const Field F;
+
+inline uint8_t step_byte(uint8_t x, uint8_t a) {
+  const uint8_t rot = static_cast<uint8_t>((x << 1) | (x >> 7));
+  return static_cast<uint8_t>((x & a) ^ rot ^ a);
+}
+
+template <class Logic>
+typename Logic::v8 step_v8(const Logic& L, const typename Logic::v8& x,
+                           const typename Logic::v8& a) {
+  typename Logic::v8 rot;
+  for (size_t b = 0; b < 8; ++b) rot[(b + 1) % 8] = x[b];
+  return L.vxor(L.vxor(L.vand(x, a), rot), a);
+}
 
 std::unique_ptr<Circuit<Field>> make_circuit(size_t nc) {
   QuadCircuit<Field> Q(F);
@@ -55,7 +67,7 @@ std::unique_ptr<Circuit<Field>> make_circuit(size_t nc) {
   Q.private_input();
   auto x = L.vinput<8>();
   auto y = L.vinput<8>();
-  L.vassert_eq(y, L.vxor(L.vand(x, a), x));
+  L.vassert_eq(y, step_v8(L, x, a));
   return Q.mkcircuit(nc);
 }
 
@@ -68,7 +80,7 @@ Instance make_instance(size_t nc) {
   uint8_t x = 0xA5;
   for (size_t c = 0; c < nc; ++c) {
     const uint8_t a = static_cast<uint8_t>(0x3C + 17 * c);
-    const uint8_t y = static_cast<uint8_t>((x & a) ^ x);
+    const uint8_t y = step_byte(x, a);
     in.a.push_back(a);
     in.x.push_back(x);
     in.y.push_back(y);
@@ -115,21 +127,20 @@ struct ProofRun {
   std::unique_ptr<ZkProof<Field>> proof;
 };
 
-ProofRun prove(const Instance& in, const Extra* extra_override = nullptr) {
+ProofRun prove(const Instance& in, bool low_memory = false) {
   ProofRun r;
   r.circuit = make_circuit(in.a.size());
   EXPECT_EQ(r.circuit->ninputs, kInputs);
   EXPECT_EQ(r.circuit->npub_in, kX);
   const Extra links = make_links(*r.circuit);
-  const Extra* extra = extra_override ? extra_override : &links;
   auto w = fill(in, r.circuit->ninputs, false);
   r.proof = std::make_unique<ZkProof<Field>>(*r.circuit, kRate, kQueries);
   const RSFactory rsf(F);
-  ZkProver<Field, RSFactory> prover(*r.circuit, F, rsf);
+  ZkProver<Field, RSFactory> prover(*r.circuit, F, rsf, low_memory);
   SecureRandomEngine rng;
-  Transcript tp((uint8_t*)"copies", 6);
+  Transcript tp(reinterpret_cast<const uint8_t*>("copies"), 6);
   prover.commit(*r.proof, *w, tp, rng);
-  EXPECT_TRUE(prover.prove(*r.proof, *w, tp, extra));
+  EXPECT_TRUE(prover.prove(*r.proof, *w, tp, &links));
   return r;
 }
 
@@ -137,18 +148,58 @@ bool verify(const ProofRun& r, const Instance& in, const Extra& extra) {
   auto pub = fill(in, r.circuit->ninputs, true);
   const RSFactory rsf(F);
   ZkVerifier<Field, RSFactory> verifier(*r.circuit, rsf, kRate, kQueries, F);
-  Transcript tv((uint8_t*)"copies", 6);
+  Transcript tv(reinterpret_cast<const uint8_t*>("copies"), 6);
   verifier.recv_commitment(*r.proof, tv);
   return verifier.verify(*r.proof, *pub, tv, &extra);
 }
 
 TEST(ZkCopies, ProvesAndVerifies) {
   set_log_level(ERROR);
-  for (size_t nc : {1, 2, 3, 8, 13}) {
-    const Instance in = make_instance(nc);
-    ProofRun r = prove(in);
-    EXPECT_TRUE(verify(r, in, make_links(*r.circuit))) << "nc=" << nc;
+  for (bool low_memory : {false, true}) {
+    for (size_t nc : {1, 2, 3, 8, 13}) {
+      const Instance in = make_instance(nc);
+      ProofRun r = prove(in, low_memory);
+      EXPECT_TRUE(verify(r, in, make_links(*r.circuit)))
+          << "nc=" << nc << " low_memory=" << low_memory;
+    }
   }
+}
+
+template <class Crypto>
+void check_crypto_suite(size_t nc) {
+  const Instance in = make_instance(nc);
+  auto circuit = make_circuit(nc);
+  const Extra links = make_links(*circuit);
+  auto w = fill(in, circuit->ninputs, false);
+  auto pub = fill(in, circuit->ninputs, true);
+  const RSFactory rsf(F);
+
+  ZkProof<Field, Crypto> proof(*circuit, kRate, kQueries);
+  ZkProver<Field, RSFactory, Crypto> prover(*circuit, F, rsf,
+                                            /*low_memory=*/true, /*stride=*/1);
+  SecureRandomEngine rng;
+  TranscriptT<Crypto> tp(reinterpret_cast<const uint8_t*>("copies"), 6);
+  prover.commit(proof, *w, tp, rng);
+  ASSERT_TRUE(prover.prove(proof, *w, tp, &links));
+
+  std::vector<uint8_t> bytes;
+  proof.write(bytes, F);
+  ZkProof<Field, Crypto> parsed(*circuit, kRate, kQueries);
+  ReadBuffer rb(bytes);
+  ASSERT_TRUE(parsed.read(rb, F));
+
+  ZkVerifier<Field, RSFactory, Crypto> verifier(*circuit, rsf, kRate, kQueries,
+                                                F);
+  TranscriptT<Crypto> tv(reinterpret_cast<const uint8_t*>("copies"), 6);
+  verifier.recv_commitment(parsed, tv);
+  EXPECT_TRUE(verifier.verify(parsed, *pub, tv, &links));
+}
+
+TEST(ZkCopies, GenericHashSuite) {
+  set_log_level(ERROR);
+  check_crypto_suite<Sha256Crypto>(6);
+  check_crypto_suite<Shake256Crypto<48>>(6);
+  check_crypto_suite<Shake256Crypto<64>>(6);
 }
 
 TEST(ZkCopies, RejectsChangedPublicInput) {
@@ -167,7 +218,7 @@ TEST(ZkCopies, RejectsBrokenLink) {
   // Each copy is valid alone, but X of copy 3 is not Y of copy 2.
   Instance in = make_instance(5);
   in.x[3] ^= 0x01;
-  in.y[3] = static_cast<uint8_t>((in.x[3] & in.a[3]) ^ in.x[3]);
+  in.y[3] = step_byte(in.x[3], in.a[3]);
   ProofRun r = prove(in);
   EXPECT_FALSE(verify(r, in, make_links(*r.circuit)));
 }
@@ -340,7 +391,7 @@ struct LayersProver : ProverLayers<Field> {
 constexpr size_t kDepth = 6;
 
 uint8_t deep(uint8_t x, uint8_t a) {
-  for (size_t i = 0; i < kDepth; ++i) x = x & (x ^ a);
+  for (size_t i = 0; i < kDepth; ++i) x = step_byte(x, a);
   return x;
 }
 
@@ -352,7 +403,7 @@ std::unique_ptr<Circuit<Field>> make_deep_circuit(size_t nc) {
   Q.private_input();
   auto x = L.vinput<8>();
   auto y = L.vinput<8>();
-  for (size_t i = 0; i < kDepth; ++i) x = L.vand(x, L.vxor(x, a));
+  for (size_t i = 0; i < kDepth; ++i) x = step_v8(L, x, a);
   L.vassert_eq(y, x);
   return Q.mkcircuit(nc);
 }

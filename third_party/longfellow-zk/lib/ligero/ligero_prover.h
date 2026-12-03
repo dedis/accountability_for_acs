@@ -44,9 +44,12 @@ namespace proofs {
 // it keeps them, as upstream. The blinding and quadratic rows are kept
 // encoded. The randomness is drawn in the upstream order, so the proof is
 // the same.
-template <class Field, class InterpolatorFactory>
+template <class Field, class InterpolatorFactory, class Crypto = DefaultCrypto>
 class LigeroProver {
   using Elt = typename Field::Elt;
+  using HashType = typename Crypto::Hash;
+  using DigestType = DigestT<Crypto>;
+  using NonceType = MerkleNonceT<Crypto>;
 
  public:
   explicit LigeroProver(const LigeroParam<Field> &p, bool low_memory = false)
@@ -80,18 +83,16 @@ class LigeroProver {
   // Not upstream: W is any type whose W[j] gives witness j (an array, or a
   // view such as ZkProver's packed inputs); it is read only during commit.
   template <class Witness>
-  void commit(LigeroCommitment<Field> &commitment, Transcript &ts,
-              const Witness &W, const size_t subfield_boundary,
+  void commit(LigeroCommitment<Field, Crypto> &commitment,
+              TranscriptT<Crypto> &ts, const Witness &W,
+              const size_t subfield_boundary,
               const LigeroQuadraticConstraint lqc[/*nq*/],
               const InterpolatorFactory &interpolator, RandomEngine &rng,
               const Field &F) {
-    // Paranoid check on the SUBFIELD_BOUNDARY correctness condition
-    for (size_t i = 0; i < subfield_boundary; ++i) {
-      check(F.in_subfield(W[i]), "element not in subfield");
-    }
     // The rows hashed by subfield bytes must lie in the subfield.
     check(p_.nsub * p_.w <= subfield_boundary,
           "subfield rows above the subfield boundary");
+    check(subfield_boundary <= p_.nw, "subfield_boundary <= p_.nw");
 
     layout(W, subfield_boundary, lqc, interpolator, rng, F);
     const auto interp = interpolator.make(p_.block, p_.block_enc);
@@ -109,10 +110,10 @@ class LigeroProver {
     // column, fed row by row. The subfield bytes of up to kStage subfield
     // rows are staged per column and hashed in one update.
     const size_t ncol = p_.block_enc - p_.dblock;
-    const std::vector<MerkleNonce> &nonce = mc_.draw_nonces(rng);
-    std::vector<Hash> column(ncol);
+    const std::vector<NonceType> &nonce = mc_.draw_nonces(rng);
+    std::vector<HashType> column(ncol);
     for (size_t j = 0; j < ncol; ++j) {
-      column[j].Update(nonce[j].bytes, MerkleNonce::kLength);
+      column[j].Update(nonce[j].bytes, NonceType::kLength);
     }
     constexpr size_t kSub = Field::kSubFieldBytes;
     constexpr size_t kStage = (256 + kSub - 1) / kSub;
@@ -143,7 +144,7 @@ class LigeroProver {
       }
     }
     flush();
-    std::vector<Digest> leaves(ncol);
+    std::vector<DigestType> leaves(ncol);
     for (size_t j = 0; j < ncol; ++j) column[j].DigestData(leaves[j].data);
     commitment.root = mc_.commit_leaves(leaves);
 
@@ -154,10 +155,10 @@ class LigeroProver {
   // HASH_OF_LLTERM is a hash of LLTERM provided by the caller.  We
   // could compute the hash locally, but usually LLTERM has a special
   // structure that makes the computation faster on the caller's side.
-  void prove(LigeroProof<Field> &proof, Transcript &ts, size_t nl,
-             size_t nllterm,
+  void prove(LigeroProof<Field, Crypto> &proof, TranscriptT<Crypto> &ts,
+             size_t nl, size_t nllterm,
              const LigeroLinearConstraint<Field> llterm[/*nllterm*/],
-             const LigeroHash &hash_of_llterm,
+             const LigeroHashT<Crypto> &hash_of_llterm,
              const LigeroQuadraticConstraint lqc[/*nq*/],
              const InterpolatorFactory &interpolator, const Field &F,
              const LigeroProductRow<Field> *row = nullptr, size_t nrowp = 1) {
@@ -169,10 +170,10 @@ class LigeroProver {
   // Not upstream: the linear terms as SPANS (several lists, each with a row
   // offset) and UNITS (terms with coefficient +-1), and the linear-test
   // vector one row at a time (LigeroRows).
-  void prove(LigeroProof<Field> &proof, Transcript &ts, size_t nl,
-             const LigeroTermSpan<Field> spans[], size_t nspans,
+  void prove(LigeroProof<Field, Crypto> &proof, TranscriptT<Crypto> &ts,
+             size_t nl, const LigeroTermSpan<Field> spans[], size_t nspans,
              const LigeroUnitSpan<Field> &units,
-             const LigeroHash &hash_of_llterm,
+             const LigeroHashT<Crypto> &hash_of_llterm,
              const LigeroQuadraticConstraint lqc[/*nq*/],
              const InterpolatorFactory &interpolator, const Field &F,
              const LigeroProductRow<Field> *row, size_t nrowp) {
@@ -271,10 +272,18 @@ class LigeroProver {
     return buf;
   }
 
-  // fill t_[i, [0,n)] with random elements
-  // If the base_only flag is true, then the random element is chosen from
-  // the base field if F is a field extension.
   void random_row(Elt *row, size_t n, RandomEngine &rng, const Field &F) {
+    if constexpr (Field::kCharacteristicTwo) {
+      if (n == 0) return;
+      std::vector<uint8_t> buf(n * Field::kBytes);
+      rng.bytes(buf.data(), buf.size());
+      for (size_t j = 0; j < n; ++j) {
+        auto maybe = F.of_bytes_field(&buf[j * Field::kBytes]);
+        check(maybe.has_value(), "of_bytes_field failed");
+        row[j] = maybe.value();
+      }
+      return;
+    }
     for (size_t j = 0; j < n; ++j) {
       row[j] = rng.elt(F);
     }
@@ -282,6 +291,17 @@ class LigeroProver {
 
   void random_subfield_row(Elt *row, size_t n, RandomEngine &rng,
                            const Field &F) {
+    if constexpr (Field::kCharacteristicTwo) {
+      if (n == 0) return;
+      std::vector<uint8_t> buf(n * Field::kSubFieldBytes);
+      rng.bytes(buf.data(), buf.size());
+      for (size_t j = 0; j < n; ++j) {
+        auto maybe = F.of_bytes_subfield(&buf[j * Field::kSubFieldBytes]);
+        check(maybe.has_value(), "of_bytes_subfield failed");
+        row[j] = maybe.value();
+      }
+      return;
+    }
     for (size_t j = 0; j < n; ++j) {
       row[j] = rng.subfield_elt(F);
     }
@@ -337,14 +357,19 @@ class LigeroProver {
     size_t nfull = 0;
     for (size_t i = 0; i < p_.nwrow; ++i) {
       // The WITNESS columns are zero after the witnesses that exist.
-      const size_t max_col = std::min(p_.w, p_.nw - i * p_.w);
+      const size_t base = i * p_.w;
+      const size_t max_col = std::min(p_.w, p_.nw - base);
       uint64_t *b = &wbits_[i * words_];
       bool is_bits = true;
       for (size_t j = 0; j < max_col; ++j) {
-        const Elt x = W[i * p_.w + j];
+        const Elt x = W[base + j];
         const bool is_one = x == F.one();
+        const bool is_bit = is_one | (x == F.zero());
+        if (!is_bit && base + j < subfield_boundary) {
+          check(F.in_subfield(x), "element not in subfield");
+        }
         b[j / 64] |= uint64_t(is_one) << (j % 64);
-        is_bits &= is_one | (x == F.zero());
+        is_bits &= is_bit;
       }
       if (!is_bits) {
         std::fill(b, b + words_, 0);
@@ -353,16 +378,27 @@ class LigeroProver {
     }
     wfull_.resize(nfull * p_.w);
 
-    for (size_t i = 0; i < p_.nwrow; ++i) {
-      // TRUE if the entire row is in the subfield
-      bool subfield_only = ((i + 1) * p_.w <= subfield_boundary);
-
-      if (subfield_only) {
-        random_subfield_row(&wrand_[i * p_.r], p_.r, rng, F);
-      } else {
-        random_row(&wrand_[i * p_.r], p_.r, rng, F);
+    const size_t nsub_rows = std::min(p_.nwrow, subfield_boundary / p_.w);
+    if constexpr (Field::kCharacteristicTwo) {
+      // Batch all subfield witness blinding draws into one rng.bytes() call.
+      if (nsub_rows > 0 && p_.r > 0) {
+        random_subfield_row(wrand_.data(), nsub_rows * p_.r, rng, F);
       }
+      if (p_.nwrow > nsub_rows && p_.r > 0) {
+        random_row(&wrand_[nsub_rows * p_.r], (p_.nwrow - nsub_rows) * p_.r,
+                   rng, F);
+      }
+    } else {
+      for (size_t i = 0; i < p_.nwrow; ++i) {
+        if (i < nsub_rows) {
+          random_subfield_row(&wrand_[i * p_.r], p_.r, rng, F);
+        } else {
+          random_row(&wrand_[i * p_.r], p_.r, rng, F);
+        }
+      }
+    }
 
+    for (size_t i = 0; i < p_.nwrow; ++i) {
       if (full_index_[i] != kBits) {
         Elt *out = &wfull_[full_index_[i] * p_.w];
         Blas<Field>::clear(p_.w, out, 1, F);
@@ -493,7 +529,8 @@ class LigeroProver {
     Blas<Field>::copy(p_.dblock - p_.block, y2, 1, &y[p_.block], 1);
   }
 
-  void compute_req(LigeroProof<Field> &proof, const size_t idx[/*nreq*/],
+  void compute_req(LigeroProof<Field, Crypto> &proof,
+                   const size_t idx[/*nreq*/],
                    const InterpolatorFactory &interpolator) {
     const auto interp = interpolator.make(p_.block, p_.block_enc);
     std::vector<Elt> buf(p_.block_enc);
@@ -507,7 +544,7 @@ class LigeroProver {
 
   const LigeroParam<Field> p_; /* safer to make copy */
   const bool low_memory_;
-  MerkleCommitment mc_;
+  MerkleCommitmentT<Crypto> mc_;
   const Field *field_ = nullptr;  // set by layout(); outlives the prover
   // The encoded blinding rows, then the encoded quadratic rows.
   std::vector<Elt> special_ /*[iw + nrow - iq, block_enc]*/;

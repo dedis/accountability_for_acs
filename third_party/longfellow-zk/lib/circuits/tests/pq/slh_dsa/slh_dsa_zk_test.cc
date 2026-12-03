@@ -24,17 +24,25 @@ namespace proofs {
 namespace slh_dsa {
 namespace {
 
-template <class P>
+template <class P, class Z = DefaultZk<P>, class Crypto = typename Z::Crypto>
 void ProveAndVerify(const Example& ex) {
   set_log_level(ERROR);
-  auto zk = SlhDsaZk<P>::Make(ex.pk, ex.ctx, ex.msg.size());
+  using Zk = SlhDsaZk<P, Z, Crypto>;
+  auto zk = Zk::Make(ex.pk, ex.ctx, ex.msg.size());
   ASSERT_NE(zk, nullptr);
+  // Before Prove(), Verify() must return false without crashing.
+  EXPECT_FALSE(zk->Verify());
+  EXPECT_EQ(zk->ProofBytes(), 0u);
   ASSERT_TRUE(zk->Prove(ex.msg, ex.sig));
+  EXPECT_GT(zk->ProofBytes(), 0u);
   EXPECT_TRUE(zk->Verify());
   EXPECT_FALSE(zk->Verify(/*tamper=*/true));
   std::vector<uint8_t> sig = ex.sig;
   sig[sig.size() / 2] ^= 1;
   EXPECT_FALSE(zk->Prove(ex.msg, sig));
+  // Failed Prove() clears any previous proof so Verify() cannot accept stale
+  // state.
+  EXPECT_FALSE(zk->Verify());
 
   // Wrong lengths are rejected without aborting.
   EXPECT_FALSE(zk->Prove(std::vector<uint8_t>(ex.msg.size() + 1), ex.sig));
@@ -43,41 +51,46 @@ void ProveAndVerify(const Example& ex) {
   EXPECT_FALSE(zk->Prove(ex.msg, sig));
   std::vector<uint8_t> pk = ex.pk;
   pk.pop_back();
-  EXPECT_EQ(SlhDsaZk<P>::Make(pk, ex.ctx, ex.msg.size()), nullptr);
-  EXPECT_EQ(SlhDsaZk<P>::Make(ex.pk, std::vector<uint8_t>(256), 0), nullptr);
-  EXPECT_EQ(SlhDsaZk<P>::Make(ex.pk, ex.ctx,
-                              SlhDsaZk<P>::kMaxMessageBytes + 1),
-            nullptr);
+  EXPECT_EQ(Zk::Make(pk, ex.ctx, ex.msg.size()), nullptr);
+  EXPECT_EQ(Zk::Make(ex.pk, std::vector<uint8_t>(256), 0), nullptr);
+  EXPECT_EQ(Zk::Make(ex.pk, ex.ctx, Zk::kMaxMessageBytes + 1), nullptr);
 }
 
 #if PROOFS_SHAKE256_DIGEST_BYTES == 64
 TEST(SlhDsaZk, Shake256s) { ProveAndVerify<SlhDsaShake256s>(Example256s()); }
 #else
 TEST(SlhDsaZk, Shake192s) { ProveAndVerify<SlhDsaShake192s>(Example192s()); }
+TEST(SlhDsaZk, Shake192sSha256Hash) {
+  ProveAndVerify<SlhDsaShake192s, ZkCategory3, Sha256Crypto>(Example192s());
+}
 #endif
 
-// Size of one copy of the step circuit, per layer.
+// Size of one copy of the step circuits (general and one-block).
 template <class P>
-void PrintStepCircuitSize() {
+void CheckStepCircuitSize() {
   const size_t n = P::n;
   auto c = SlhDsaZk<P>::make_circuit(1);
-  {
-    size_t wires = 0;
-    for (size_t ly = 0; ly < c->nl; ++ly) {
-      printf("n=%zu layer %2zu: nw=%7zu nterms=%8zu\n", n, ly,
-             size_t(c->l[ly].nw), c->l[ly].nterms());
-      wires += c->l[ly].nw;
-    }
-    printf("n=%zu: nl=%zu ninputs=%zu npub=%zu wires=%zu nterms=%zu\n", n,
-           c->nl, c->ninputs, c->npub_in, wires, c->nterms());
+  auto c1 = SlhDsaZk<P>::make_circuit1(1);
+  ASSERT_NE(c, nullptr);
+  ASSERT_NE(c1, nullptr);
+  EXPECT_LT(c1->ninputs, c->ninputs);
+  EXPECT_EQ(c->nl, c1->nl);
+  size_t wires = 0;
+  for (size_t ly = 0; ly < c->nl; ++ly) {
+    printf("n=%zu layer %2zu: nw=%7zu nterms=%8zu\n", n, ly,
+           size_t(c->l[ly].nw), c->l[ly].nterms());
+    wires += c->l[ly].nw;
   }
+  printf("n=%zu: nl=%zu ninputs=%zu npub=%zu wires=%zu nterms=%zu "
+         "(one-block ninputs=%zu)\n",
+         n, c->nl, c->ninputs, c->npub_in, wires, c->nterms(), c1->ninputs);
 }
 
 TEST(SlhDsaZk, StepCircuitSize) {
 #if PROOFS_SHAKE256_DIGEST_BYTES == 64
-  PrintStepCircuitSize<SlhDsaShake256s>();
+  CheckStepCircuitSize<SlhDsaShake256s>();
 #else
-  PrintStepCircuitSize<SlhDsaShake192s>();
+  CheckStepCircuitSize<SlhDsaShake192s>();
 #endif
 }
 
@@ -86,17 +99,21 @@ TEST(SlhDsaZk, StepCircuitSize) {
 template <class P, class Z>
 void ExpectSoundness(const char* name, const Example& ex, double want) {
   using Zk = SlhDsaZk<P, Z>;
-  const Plan<P> plan(ex.pk, ex.ctx, std::vector<uint8_t>(ex.msg.size()),
-                     std::vector<uint8_t>(P::sig_bytes));
-  const auto circuit = Zk::make_circuit(plan.copies.size());
-  const ZkProof<typename Zk::Field> proof(*circuit, Zk::kLigeroRate,
-                                          Zk::kLigeroQueries);
-  const ZkSoundness s = zk_soundness(*circuit, proof.param,
-                                     double(Zk::Field::kBits));
-  printf("%s %zu-bit field, %zu queries: sumcheck %.1f proximity %.1f "
-         "field %.1f linear %.1f total %.1f\n",
-         name, size_t(Zk::Field::kBits), Zk::kLigeroQueries, s.sumcheck,
-         s.proximity, s.field, s.linear, s.total);
+  auto zk = Zk::Make(ex.pk, ex.ctx, ex.msg.size());
+  ASSERT_NE(zk, nullptr);
+  const auto& lay = zk->layout();
+  std::vector<const Circuit<typename Zk::Field>*> circuits;
+  circuits.reserve(lay.parts());
+  for (size_t p = 0; p < lay.parts(); ++p) circuits.push_back(&lay.circuit(p));
+  const LigeroParam<typename Zk::Field> param =
+      lay.template ligero_param<typename Zk::CryptoSuite>(Zk::kLigeroRate,
+                                                          Zk::kLigeroQueries);
+  const ZkSoundness s =
+      zk_soundness(circuits, param, double(Zk::Field::kBits));
+  printf("%s %zu-bit field, %zu queries, %zu parts: sumcheck %.1f proximity "
+         "%.1f field %.1f linear %.1f total %.1f\n",
+         name, size_t(Zk::Field::kBits), Zk::kLigeroQueries, lay.parts(),
+         s.sumcheck, s.proximity, s.field, s.linear, s.total);
   EXPECT_GE(s.total, want);
 }
 
@@ -167,11 +184,12 @@ TEST(SlhDsaZk, EvalShortcutsMatchReference) {
 
   // One copy of each kind: the message hash, a FORS leaf, a Merkle step, an
   // inactive and an active WOTS+ step, a checksum step, a later block.
-  std::vector<size_t> pick = {0, 1, 2};
+  std::vector<size_t> pick = {0, 1};
   auto first = [&](auto pred) {
     for (size_t c = 0; c < plan.copies.size(); ++c) {
       if (pred(plan.copies[c])) return c;
     }
+    check(false, "no matching copy");
     return size_t(0);
   };
   pick.push_back(first([](const Copy& cp) { return cp.swap_en; }));
@@ -250,15 +268,13 @@ TEST(SlhDsaZk, OneBlockStep) {
   const Plan<P> plan(Val::konst(ex.pk.data(), P::n),
                      Val::konst(ex.pk.data() + P::n, P::n), ex.ctx,
                      Val::free(ex.msg.data(), ex.msg.size()), ex.sig,
-                     /*sig_public=*/false, /*one_block=*/true);
+                     /*one_block=*/true);
   ASSERT_TRUE(plan.native_ok);
   ASSERT_EQ(plan.copies.size(), general.copies.size());
   std::vector<size_t> ones, others;
   for (size_t c = 0; c < plan.copies.size(); ++c) {
     const Copy& cp = plan.copies[c];
-    EXPECT_EQ(std::vector<uint8_t>(cp.r, cp.r + P::n),
-              std::vector<uint8_t>(general.copies[c].r,
-                                   general.copies[c].r + P::n));
+    EXPECT_EQ(std::memcmp(cp.r, general.copies[c].r, P::n), 0);
     (cp.one ? ones : others).push_back(c);
   }
   EXPECT_GT(ones.size(), 98 * plan.copies.size() / 100);
@@ -335,12 +351,13 @@ void BM_Combined(benchmark::State& state, Example (*example)()) {
     const auto t0 = std::chrono::steady_clock::now();
     check(zk->Prove(ex.msg, ex.sig), "SLH-DSA proof failed");
     const int64_t prove_ns = NsSince(t0);
+    const std::vector<uint8_t> bytes = zk->SerializeProof();
     const auto t1 = std::chrono::steady_clock::now();
-    check(zk->Verify(), "SLH-DSA proof did not verify");
+    check(zk->VerifyBytes(bytes), "SLH-DSA proof did not verify");
     const int64_t verify_ns = NsSince(t1);
     state.counters["prove_ns"] = static_cast<double>(prove_ns);
     state.counters["verify_ns"] = static_cast<double>(verify_ns);
-    state.counters["proof_bytes"] = static_cast<double>(zk->ProofBytes());
+    state.counters["proof_bytes"] = static_cast<double>(bytes.size());
     state.counters["copies"] = static_cast<double>(zk->copies());
   }
 }

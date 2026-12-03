@@ -124,9 +124,11 @@ class ProverLayers {
 
   // Generate proof for circuit, as a protected member, the caller must
   // ensure that input parameters are valid.
+  template <class Crypto>
   void prove(Proof<Field>* pr, const Proof<Field>* pad,
              const Circuit<Field>* circ, const inputs& in, ProofAux<Field>* aux,
-             bindings& bnd, TranscriptSumcheck<Field>& ts, const Field& F) {
+             bindings& bnd, TranscriptSumcheck<Field, Crypto>& ts,
+             const Field& F) {
     auto run = [&](size_t ly, Eqs<Field>* EQ, HQuad<Field>* EQUAD,
                    const Elt& /*alpha*/) {
       layer(pr, pad, ts, bnd, ly, circ->logc, circ->l[ly].logw, EQ, EQUAD,
@@ -153,10 +155,11 @@ class ProverLayers {
   // nl / STRIDE + STRIDE layers instead of nl, for one more evaluation of
   // every layer; the values, and so the proof, are the same. STRIDE = 0
   // takes ceil(sqrt(nl)); STRIDE = 1 keeps every layer.
+  template <class Crypto>
   bool prove_low_memory(Proof<Field>* pr, const Proof<Field>* pad,
                         const Circuit<Field>* circ, const PackedLayer& W0,
                         ProofAux<Field>* aux, bindings& bnd,
-                        TranscriptSumcheck<Field>& ts, const Field& F,
+                        TranscriptSumcheck<Field, Crypto>& ts, const Field& F,
                         size_t stride = 0) {
     const size_t nl = circ->nl;
     const corner_t nc = circ->nc;
@@ -237,11 +240,11 @@ class ProverLayers {
 
   // The body of prove(). RUN(ly, EQ, EQUAD, alpha) proves layer LY (layer()
   // or layer_packed()); it is called for ly = 0, 1, ..., nl-1.
-  template <class Run>
+  template <class Run, class Crypto>
   void prove_layers(Proof<Field>* pr, const Proof<Field>* pad,
                     const Circuit<Field>* circ, const Run& run,
                     ProofAux<Field>* aux, bindings& bnd,
-                    TranscriptSumcheck<Field>& ts, const Field& F) {
+                    TranscriptSumcheck<Field, Crypto>& ts, const Field& F) {
     size_t logc = circ->logc;
     corner_t nc = circ->nc;
 
@@ -349,7 +352,8 @@ class ProverLayers {
     const Elt zero = F.zero();
     Elt* Vg = &row[0];
     std::vector<uint64_t> acc(W.words());
-    std::vector<typename Coords::Scalar> srow(Coords::kOn ? n0 : 0);
+    std::vector<typename Coords::Scalar> srow(
+        (Coords::kOn && !Field::kCharacteristicTwo) ? n0 : 0);
     for (corner_t g = 0; g < nv; ++g) {
       if constexpr (Field::kCharacteristicTwo) {
         // In characteristic two, a sum of products of bit wires with
@@ -540,8 +544,9 @@ class ProverLayers {
   logw: number of sumcheck rounds in r, l
   logc: number of sumcheck rounds in c
   */
+  template <class Crypto>
   void layer(Proof<Field>* pr, const Proof<Field>* pad,
-             TranscriptSumcheck<Field>& ts, bindings& bnd, size_t layer,
+             TranscriptSumcheck<Field, Crypto>& ts, bindings& bnd, size_t layer,
              size_t logc, size_t logw, Eqs<Field>* EQ, HQuad<Field>* EQUAD,
              Dense<Field>* W, const Field& F) {
     check(EQ->n() == W->n0_, "EQ->n() == W->n0_");
@@ -592,10 +597,12 @@ class ProverLayers {
   // store the claims W[R,C] and W[L,C] in the proof and, without the pad,
   // in BND.wc (not upstream), and set BND to the new bindings. LAZY (the
   // packed prover) sums the round polynomials before their reduction.
+  template <class Crypto>
   void hand_rounds(Proof<Field>* pr, const Proof<Field>* pad,
-                   TranscriptSumcheck<Field>& ts, bindings& bnd, size_t layer,
-                   size_t logw, Eqs<Field>* EQ, HQuad<Field>* EQUAD,
-                   Dense<Field>* W, const Field& F, bool lazy = false) {
+                   TranscriptSumcheck<Field, Crypto>& ts, bindings& bnd,
+                   size_t layer, size_t logw, Eqs<Field>* EQ,
+                   HQuad<Field>* EQUAD, Dense<Field>* W, const Field& F,
+                   bool lazy = false) {
     bnd.logv = logw;
     Elt eq0 = EQ->scalar();
 
@@ -742,8 +749,9 @@ class ProverLayers {
 
   // Ends the round: the polynomial s from the sums and CLAIM, sent as in
   // round_c(); CLAIM becomes s(R) for the challenge R, which is returned.
+  template <class Crypto>
   Elt end_round(Proof<Field>* pr, const Proof<Field>* pad,
-                TranscriptSumcheck<Field>& ts, size_t ly, size_t round,
+                TranscriptSumcheck<Field, Crypto>& ts, size_t ly, size_t round,
                 const Round& rd, const Sums& s, Elt& claim, const Field& F) {
     const Elt c[2] = {F.subf(F.one(), rd.q), rd.q};
     const Elt l0 = F.mulf(rd.el0, s.p0), l1 = F.mulf(rd.el1, s.p1);
@@ -776,11 +784,13 @@ class ProverLayers {
   // runs of one wire r (about two terms per run in the sponge circuits):
   // SCALED[c] = E[c / 2] W[r, c] is computed once per run, so a pure pair
   // takes two multiplications per term.
+  template <class Crypto>
   void copy_rounds(Proof<Field>* pr, const Proof<Field>* pad,
-                   TranscriptSumcheck<Field>& ts, bindings& bnd, size_t ly,
-                   size_t first, corner_t nc, size_t logc, Eqs<Field>* EQ,
-                   HQuad<Field>* EQUAD, Dense<Field>* W, std::vector<Elt>& eqx,
-                   std::vector<Elt>& scaled, Elt claim, const Field& F) {
+                   TranscriptSumcheck<Field, Crypto>& ts, bindings& bnd,
+                   size_t ly, size_t first, corner_t nc, size_t logc,
+                   Eqs<Field>* EQ, HQuad<Field>* EQUAD, Dense<Field>* W,
+                   std::vector<Elt>& eqx, std::vector<Elt>& scaled, Elt claim,
+                   const Field& F) {
     for (size_t round = first; round < logc; ++round) {
       // BND.q[round] is still the copy binding of EQ: it is set below.
       const Round rd = begin_round(*EQ, round, nc, bnd.q[round], eqx, F);
@@ -833,10 +843,11 @@ class ProverLayers {
   // dW[l], dW the difference of the two copies. When both wires are bit
   // wires, these depend only on the four bits: the round adds E[p] into one
   // of 16 classes. Same polynomials and values as layer().
+  template <class Crypto>
   void layer_packed(Proof<Field>* pr, const Proof<Field>* pad,
-                    TranscriptSumcheck<Field>& ts, bindings& bnd, size_t ly,
-                    corner_t nc, size_t logc, size_t logw, Eqs<Field>* EQ,
-                    HQuad<Field>* EQUAD, const PackedLayer& W,
+                    TranscriptSumcheck<Field, Crypto>& ts, bindings& bnd,
+                    size_t ly, corner_t nc, size_t logc, size_t logw,
+                    Eqs<Field>* EQ, HQuad<Field>* EQUAD, const PackedLayer& W,
                     Dense<Field>* work, std::vector<Elt>& eqx,
                     std::vector<Elt>& scaled, Elt claim, const Field& F) {
     check(logw <= Proof<Field>::kMaxBindings, "logw <= kMaxBindings");
@@ -942,8 +953,9 @@ class ProverLayers {
   // wires in characteristic two (round1_bits), base elements for bit and
   // base wires in odd characteristic (round1_base). Other wires take the
   // entries as elements (round1_full). CLAIM is the claim of the round.
+  template <class Crypto>
   void round1(Proof<Field>* pr, const Proof<Field>* pad,
-              TranscriptSumcheck<Field>& ts, bindings& bnd, size_t ly,
+              TranscriptSumcheck<Field, Crypto>& ts, bindings& bnd, size_t ly,
               corner_t nc, Eqs<Field>* EQ, HQuad<Field>* EQUAD,
               const PackedLayer& W, const Elt& r0, std::vector<Elt>& eqx,
               Elt& claim, const Field& F) {
@@ -1304,9 +1316,10 @@ class ProverLayers {
     F.add(h2, Mac::reduce(s2, F));
   }
 
+  template <class Crypto>
   Elt /*R*/ round_c(Proof<Field>* pr, const Proof<Field>* pad,
-                    TranscriptSumcheck<Field>& ts, size_t layer, size_t round,
-                    CPoly poly, const Field& F) {
+                    TranscriptSumcheck<Field, Crypto>& ts, size_t layer,
+                    size_t round, CPoly poly, const Field& F) {
     check(round < Proof<Field>::kMaxBindings, "round < kMaxBindings");
 
     if (pad) {
@@ -1317,9 +1330,10 @@ class ProverLayers {
     return ts.round(poly);
   }
 
+  template <class Crypto>
   Elt /*R*/ round_h(Proof<Field>* pr, const Proof<Field>* pad,
-                    TranscriptSumcheck<Field>& ts, size_t layer, size_t hand,
-                    size_t round, WPoly poly, const Field& F) {
+                    TranscriptSumcheck<Field, Crypto>& ts, size_t layer,
+                    size_t hand, size_t round, WPoly poly, const Field& F) {
     check(round < Proof<Field>::kMaxBindings, "round < kMaxBindings");
     if (pad) {
       poly.sub(pad->l[layer].hp[hand][round], F);
@@ -1328,9 +1342,10 @@ class ProverLayers {
     return ts.round(poly);
   }
 
+  template <class Crypto>
   void end_layer(Proof<Field>* pr, const Proof<Field>* pad,
-                 TranscriptSumcheck<Field>& ts, size_t layer, const Elt wc[2],
-                 const Field& F) {
+                 TranscriptSumcheck<Field, Crypto>& ts, size_t layer,
+                 const Elt wc[2], const Field& F) {
     Elt tt[2] = {wc[0], wc[1]};
     if (pad) {
       F.sub(tt[0], pad->l[layer].wc[0]);

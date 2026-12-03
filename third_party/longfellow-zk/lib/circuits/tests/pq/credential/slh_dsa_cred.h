@@ -366,13 +366,11 @@ class SlhDsaCredential {
     slh_dsa::Plan<P> issuer(
         slh_dsa::Val::konst(show.issuer_pk.data(), P::n),
         slh_dsa::Val::konst(show.issuer_pk.data() + P::n, P::n), ctx,
-        to_val(cred.digest), sec->issuer_sig, /*sig_public=*/false,
-        /*one_block=*/true);
+        to_val(cred.digest), sec->issuer_sig, /*one_block=*/true);
     // The user's signature (C4 with CFT) is private.
     slh_dsa::Plan<P> user(to_val(slice(pk, 0, P::n)),
                           to_val(slice(pk, P::n, P::n)), ctx, to_val(msg),
-                          sec->user_sig, /*sig_public=*/false,
-                          /*one_block=*/true);
+                          sec->user_sig, /*one_block=*/true);
     b.native_ok = issuer.native_ok && user.native_ok;
     const size_t nissuer = issuer.copies.size();
     const size_t ncopies = nissuer + user.copies.size();

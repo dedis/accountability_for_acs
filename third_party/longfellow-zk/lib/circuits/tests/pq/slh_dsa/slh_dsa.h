@@ -8,8 +8,8 @@
 // is one copy of the circuit in slh_dsa_circuit.h. A copy absorbs one
 // 136-byte block and proves the permutation. For the second and later
 // blocks of a call, the copy's private block holds the previous output XOR
-// the data (rate part), and its capacity input the previous capacity. Plan walks the verification algorithm and records, for each
-// copy:
+// the data (rate part), and its capacity input the previous capacity. Plan
+// walks the verification algorithm and records, for each copy:
 //
 //  - its public inputs: the constant bits of the block (PUB) and which bits
 //    are private (MASK), and the flags of the copy;
@@ -17,8 +17,8 @@
 //  - link constraints: private bit = private bit of another copy, or
 //    private bit = constant, or (later blocks) private bit = previous output
 //    bit XOR (data bit or constant). They carry hash outputs, digest bits,
-//    indices and chained states between copies; XOR is addition in GF(2^128),
-//    so all are linear constraints on the committed witness.
+//    indices and chained states between copies; XOR is addition in
+//    characteristic 2, so all are linear constraints on the committed witness.
 //
 // The copies, public inputs and links depend only on the parameter set,
 // the public key, the context and the message length, never on the
@@ -59,6 +59,10 @@ struct Params {
   static constexpr size_t sig_bytes = (1 + kK * (1 + kA) + kH + kD * len) * kN;
   static_assert(kH % kD == 0, "h must be a multiple of d");
   static_assert(kH - kH / kD <= 64, "idx_tree must fit in 64 bits");
+  static_assert(kN <= 32, "n must fit in Copy::r");
+  static_assert(kM <= 136, "digest must fit in one SHAKE256 rate block");
+  static_assert(len1 * (w - 1) < (size_t(1) << 12),
+                "checksum must fit in kAccBits");
 };
 
 using SlhDsaShake192s = Params<24, 63, 7, 14, 17, 39>;
@@ -74,57 +78,42 @@ constexpr size_t kAdrsBytes = 32;
 constexpr size_t kAccBits = 12;    // WOTS+ checksum accumulator
 constexpr size_t kSlices = 1;      // sha3_slice_at() round 23
 
-// Inputs of one copy. Public: the constant one, PUB (1088 bits), MASK
-// (1088 bits), CONT, SWAP_EN, IS_WOTS, J (4 bits), IS_ACC. Private inputs
-// are numbered from the first private input (lane L is A[L % 5][L / 5]):
-template <size_t kN>
+// Inputs of one copy (kOneBlock == false: general layout; kOneBlock == true:
+// one-block copy Layout1 whose output is read only through R, with zero
+// capacity, no committed output state, and private bytes only in [0, W)).
+template <size_t kN, bool kOneBlock = false>
 struct Layout {
   // Byte offset of the two n-byte windows that SWAP exchanges; the message
   // of F and H starts there (PK.seed || ADRS || M).
   static constexpr size_t window = kN + kAdrsBytes;
-  static_assert(window + 2 * kN <= kRate, "windows must fit in one block");
+  static constexpr size_t W = window + 2 * kN;
+  static_assert(W <= kRate, "windows must fit in one block");
 
-  static constexpr size_t npub = 1 + 2 * 8 * kRate + 8;
+  static constexpr size_t kBlockBytes = kOneBlock ? W : kRate;
+  static constexpr size_t npub =
+      1 + 8 * kRate + 8 * kBlockBytes + (kOneBlock ? 7 : 8);
 
-  static constexpr size_t cap = 0;  // lanes 17..24 of the previous output
-  static constexpr size_t block = cap + 64 * kCapLanes;  // byte i bit b: 8i+b
-  static constexpr size_t swap = block + 8 * kRate;
+  static constexpr size_t cap = 0;  // lanes 17..24 of previous output (!one)
+  static constexpr size_t block = kOneBlock ? 0 : cap + 64 * kCapLanes;
+  static constexpr size_t swap = block + 8 * kBlockBytes;
   static constexpr size_t digit = swap + 1;
   static constexpr size_t acc_in = digit + 4;
   static constexpr size_t acc_out = acc_in + kAccBits;
   static constexpr size_t r = acc_out + kAccBits;
   static constexpr size_t bw = r + 8 * kN;
-  // The permutation output: the last slice of the block witness.
+  // The permutation output: the last slice of the block witness (!kOneBlock).
   static constexpr size_t sout = bw + (kSlices - 1) * kStateBits;
-  static constexpr size_t npriv = bw + kSlices * kStateBits;
+  static constexpr size_t npriv = kOneBlock ? bw : bw + kSlices * kStateBits;
 
-  // Private offset of bit B of output byte I.
+  // Private offset of bit B of output byte I (!kOneBlock).
   static constexpr size_t sout_bit(size_t i, size_t b) {
+    static_assert(!kOneBlock, "one-block copy has no output state");
     return sout + ((i / 8) % 5 * 5 + (i / 8) / 5) * 64 + 8 * (i % 8) + b;
   }
 };
 
-// Inputs of a one-block copy (not upstream): a call of one block whose
-// output is read only through R (F and H of FIPS 205; Plan with
-// ONE_BLOCK). Its capacity input is zero and its output state is not
-// committed, and only the bytes [0, W) of its block can be private
-// (PK.seed || ADRS || M, M of at most 2n bytes). Public: the constant one,
-// PUB (1088 bits), MASK of the first W bytes, SWAP_EN, IS_WOTS, J (4 bits),
-// IS_ACC. Private: the first W bytes of the block, SWAP, DIGIT, ACC_IN,
-// ACC_OUT, R.
 template <size_t kN>
-struct Layout1 {
-  static constexpr size_t window = Layout<kN>::window;
-  static constexpr size_t W = window + 2 * kN;
-  static constexpr size_t npub = 1 + 8 * kRate + 8 * W + 7;
-  static constexpr size_t block = 0;
-  static constexpr size_t swap = block + 8 * W;
-  static constexpr size_t digit = swap + 1;
-  static constexpr size_t acc_in = digit + 4;
-  static constexpr size_t acc_out = acc_in + kAccBits;
-  static constexpr size_t r = acc_out + kAccBits;
-  static constexpr size_t npriv = r + 8 * kN;
-};
+using Layout1 = Layout<kN, true>;
 
 // A private input of one copy.
 struct Wire {
@@ -132,21 +121,17 @@ struct Wire {
   uint32_t off;
 
   bool operator==(const Wire& o) const { return copy == o.copy && off == o.off; }
-  bool operator!=(const Wire& o) const { return !(*this == o); }
 };
 
 // One bit of a value, with its native value. An external bit (EXT: an
 // index chosen by the caller) is a private input outside the copies of the
-// plan; the plan records its links to it in ext_eq and ext_sum. A fixed bit
-// is placed as a free bit (private) and constrained to its value: a public
-// signature, whose bytes the hash steps may swap or pass through, which
-// they do only for private bytes (not upstream).
+// plan; the plan records its links to it in ext_eq and ext_sum.
 struct Bit {
-  enum Kind : uint8_t { kConst, kWire, kFree, kExt, kFixed };
-  Kind kind;
-  bool value;
-  Wire w;
-  uint32_t ext;
+  enum Kind : uint8_t { kConst, kWire, kFree, kExt };
+  Kind kind = kConst;
+  bool value = false;
+  Wire w{0, 0};
+  uint32_t ext = 0;
 
   static Bit konst(bool v) { return Bit{kConst, v, Wire{0, 0}, 0}; }
   static Bit free(bool v) { return Bit{kFree, v, Wire{0, 0}, 0}; }
@@ -154,41 +139,33 @@ struct Bit {
   static Bit external(bool v, uint32_t e) {
     return Bit{kExt, v, Wire{0, 0}, e};
   }
-  static Bit fixed_private(bool v) { return Bit{kFixed, v, Wire{0, 0}, 0}; }
 };
 
 // A byte string; bit b of byte i is BITS[8i + b].
 struct Val {
   std::vector<Bit> bits;
 
-  size_t size() const { return bits.size() / 8; }
-  uint8_t byte(size_t i) const {
-    uint8_t x = 0;
-    for (size_t b = 0; b < 8; ++b) x |= uint8_t(bits[8 * i + b].value) << b;
-    return x;
+  size_t size() const {
+    check(bits.size() % 8 == 0, "Val bit count must be a multiple of 8");
+    return bits.size() / 8;
   }
   void append(const Val& v) {
     bits.insert(bits.end(), v.bits.begin(), v.bits.end());
   }
   static Val konst(const uint8_t* p, size_t len) {
-    Val v;
-    for (size_t i = 0; i < len; ++i) {
-      for (size_t b = 0; b < 8; ++b) v.bits.push_back(Bit::konst((p[i] >> b) & 1));
-    }
-    return v;
+    return from_bytes(p, len, Bit::kConst);
   }
   static Val free(const uint8_t* p, size_t len) {
-    Val v;
-    for (size_t i = 0; i < len; ++i) {
-      for (size_t b = 0; b < 8; ++b) v.bits.push_back(Bit::free((p[i] >> b) & 1));
-    }
-    return v;
+    return from_bytes(p, len, Bit::kFree);
   }
-  static Val fixed_private(const uint8_t* p, size_t len) {
+
+ private:
+  static Val from_bytes(const uint8_t* p, size_t len, Bit::Kind kind) {
     Val v;
+    v.bits.reserve(8 * len);
     for (size_t i = 0; i < len; ++i) {
       for (size_t b = 0; b < 8; ++b) {
-        v.bits.push_back(Bit::fixed_private((p[i] >> b) & 1));
+        v.bits.push_back(Bit{kind, bool((p[i] >> b) & 1), Wire{0, 0}, 0});
       }
     }
     return v;
@@ -199,20 +176,20 @@ struct Val {
 struct Copy {
   bool one = false;  // a one-block copy (Layout1), else Layout
   // Public inputs.
-  uint8_t pub[kRate];
-  uint8_t mask[kRate];
-  bool cont, swap_en, is_wots, is_acc;
-  uint8_t j;
+  uint8_t pub[kRate]{};
+  uint8_t mask[kRate]{};
+  bool cont = false, swap_en = false, is_wots = false, is_acc = false;
+  uint8_t j = 0;
   // Private inputs.
-  uint64_t cap[kCapLanes];
-  uint8_t block[kRate];
-  bool swap;
-  uint8_t digit;
-  uint16_t acc_in, acc_out;
-  uint8_t r[32];
+  uint64_t cap[kCapLanes]{};
+  uint8_t block[kRate]{};
+  bool swap = false;
+  uint8_t digit = 0;
+  uint16_t acc_in = 0, acc_out = 0;
+  uint8_t r[32]{};
   // The Keccak-f witness: the state after round 23 (the only slice), lane
   // (x, y) at [x][y]. Not upstream: the other rounds are not stored.
-  uint64_t sout[5][5];
+  uint64_t sout[5][5]{};
 };
 
 // Options of one hash call.
@@ -264,28 +241,26 @@ class Plan {
   // PK: 2n bytes. MSG: the message, private; only its length is public.
   // SIG: sig_bytes bytes, private. The verifier passes zeros for both.
   Plan(const std::vector<uint8_t>& pk, const std::vector<uint8_t>& ctx,
-       const std::vector<uint8_t>& msg, const std::vector<uint8_t>& sig) {
-    size_t slices = 0;
-    for (size_t round = 0; round < 24; ++round) slices += sha3_slice_at(round);
-    check(slices == kSlices, "unexpected SHA3 slicing");
+       const std::vector<uint8_t>& msg, const std::vector<uint8_t>& sig,
+       bool one_block = false) {
+    check_slicing();
     // FIPS 205 Alg. 24: a wrong length does not verify (no copies).
     if (!valid_statement(pk, ctx) || sig.size() != P::sig_bytes) return;
+    one_block_ = one_block;
     verify(Val::konst(pk.data(), P::n), Val::konst(pk.data() + P::n, P::n), ctx,
            Val::free(msg.data(), msg.size()), sig);
   }
 
   // The key (PK.seed, PK.root) and the message as bits, which may be
   // external (not upstream): a private key, or a message computed
-  // elsewhere in a larger proof. With SIG_PUBLIC, the signature bytes are
-  // fixed to their values by the statement (as C4), else free. With
-  // ONE_BLOCK, the calls of one block read only through R are one-block
-  // copies (Layout1).
+  // elsewhere in a larger proof. With ONE_BLOCK, the calls of one block read
+  // only through R are one-block copies (Layout1).
   Plan(const Val& seed, const Val& root, const std::vector<uint8_t>& ctx,
-       const Val& msg, const std::vector<uint8_t>& sig, bool sig_public,
+       const Val& msg, const std::vector<uint8_t>& sig,
        bool one_block = false) {
+    check_slicing();
     check(seed.size() == P::n && root.size() == P::n, "key length");
     if (ctx.size() > 255 || sig.size() != P::sig_bytes) return;
-    sig_public_ = sig_public;
     one_block_ = one_block;
     verify(seed, root, ctx, msg, sig);
   }
@@ -300,10 +275,6 @@ class Plan {
   bool value(const Wire& w) const {
     const Copy& cp = copies.at(w.copy);
     const size_t off = w.off;
-    auto lane_bit = [](const uint64_t lanes[5][5], size_t i) {
-      const size_t lane = i / 64;
-      return bool((lanes[lane / 5][lane % 5] >> (i % 64)) & 1);
-    };
     const Offsets& o = at(cp);
     if (!cp.one && off < L::block) return (cp.cap[off / 64] >> (off % 64)) & 1;
     if (off < o.swap) {
@@ -317,18 +288,24 @@ class Plan {
       return (cp.r[(off - o.r) / 8] >> ((off - o.r) % 8)) & 1;
     }
     check(!cp.one && off < L::npriv, "private input offset");
-    return lane_bit(cp.sout, (off - L::bw) % kStateBits);
+    return bit_of(cp, off);
   }
 
  private:
   Val seed_, root_;
-  bool sig_public_ = false;
   bool one_block_ = false;
+
+  static void check_slicing() {
+    size_t slices = 0;
+    for (size_t round = 0; round < 24; ++round) slices += sha3_slice_at(round);
+    check(slices == kSlices, "unexpected SHA3 slicing");
+  }
 
   // Wire references to the first NBYTES output bytes of copy C.
   Val output(size_t c, size_t nbytes) const {
     check(!copies[c].one, "a one-block copy has no output state");
     Val v;
+    v.bits.reserve(8 * nbytes);
     for (size_t i = 0; i < nbytes; ++i) {
       for (size_t b = 0; b < 8; ++b) {
         const size_t off = L::sout_bit(i, b);
@@ -341,6 +318,7 @@ class Plan {
   // Wire references to the n-byte result R of copy C.
   Val result(size_t c) const {
     Val v;
+    v.bits.reserve(8 * P::n);
     for (size_t i = 0; i < 8 * P::n; ++i) {
       v.bits.push_back(Bit::wire((copies[c].r[i / 8] >> (i % 8)) & 1,
                                  wire(c, at(copies[c]).r + i)));
@@ -349,6 +327,7 @@ class Plan {
   }
 
   static Wire wire(size_t c, size_t off) {
+    check(c <= UINT32_MAX && off <= UINT32_MAX, "wire index overflow");
     return Wire{static_cast<uint32_t>(c), static_cast<uint32_t>(off)};
   }
 
@@ -363,7 +342,7 @@ class Plan {
   void link(size_t c, size_t off, const Bit& bit) {
     if (bit.kind == Bit::kWire) {
       eq.push_back({wire(c, off), bit.w});
-    } else if (bit.kind == Bit::kConst || bit.kind == Bit::kFixed) {
+    } else if (bit.kind == Bit::kConst) {
       fixed.push_back({wire(c, off), bit.value});
     } else if (bit.kind == Bit::kExt) {
       ext_eq.push_back({wire(c, off), bit.ext});
@@ -411,7 +390,7 @@ class Plan {
             const bool prev_value = bit_of(copies[last - 1], prev.off);
             cp.mask[i] |= uint8_t(1) << b;
             cp.block[i] |= uint8_t(prev_value ^ bit.value) << b;
-            if (bit.kind == Bit::kConst || bit.kind == Bit::kFixed) {
+            if (bit.kind == Bit::kConst) {
               sum_fixed.push_back({{w, prev}, bit.value});
             } else if (bit.kind == Bit::kWire) {
               sum.push_back({w, prev, bit.w});
@@ -476,7 +455,9 @@ class Plan {
       }
       Sha3Witness::BlockWitness bw;
       Sha3Witness::compute_witness_block(A, bw);
-      std::memcpy(cp.sout, bw.a_intermediate[23], sizeof(cp.sout));
+      if (!cp.one) {
+        std::memcpy(cp.sout, bw.a_intermediate[23], sizeof(cp.sout));
+      }
 
       const bool active = !cp.is_wots || cp.j >= cp.digit;
       for (size_t i = 0; i < P::n; ++i) {
@@ -509,6 +490,8 @@ class Plan {
   // NBYTES bytes of V at OFF; higher bits are zero.
   static void put_be(Val& v, size_t off, size_t nbytes,
                      const std::vector<Bit>& bits) {
+    check(off + nbytes <= v.size() && bits.size() <= 8 * nbytes,
+          "put_be out of range");
     for (size_t t = 0; t < 8 * nbytes; ++t) {
       v.bits[8 * (off + nbytes - 1 - t / 8) + t % 8] =
           t < bits.size() ? bits[t] : Bit::konst(false);
@@ -519,6 +502,7 @@ class Plan {
   static std::vector<Bit> range(const std::vector<Bit>& bits, size_t lo,
                                 size_t hi) {
     std::vector<Bit> r;
+    r.reserve(hi - lo);
     for (size_t t = lo; t < hi; ++t) {
       r.push_back(t < bits.size() ? bits[t] : Bit::konst(false));
     }
@@ -527,6 +511,9 @@ class Plan {
 
   static Val cat(std::initializer_list<const Val*> parts) {
     Val v;
+    size_t total = 0;
+    for (const Val* p : parts) total += p->bits.size();
+    v.bits.reserve(total);
     for (const Val* p : parts) v.append(*p);
     return v;
   }
@@ -545,8 +532,7 @@ class Plan {
     root_ = root;
     size_t at = 0;  // signature cursor
     auto take = [&](size_t len) {
-      Val v = sig_public_ ? Val::fixed_private(sig.data() + at, len)
-                          : Val::free(sig.data() + at, len);
+      Val v = Val::free(sig.data() + at, len);
       at += len;
       return v;
     };
@@ -647,10 +633,22 @@ class Plan {
   Val xmss(uint32_t layer, const std::vector<Bit>& tree,
            const std::vector<Bit>& leaf, const Val& msg, Take& take) {
     constexpr size_t n = P::n, hp = P::hp;
+    auto wots_base = adrs(layer, kWotsHash, 0, 0, 0);
+    put_be(wots_base, 4, 12, tree);
+    put_be(wots_base, 20, 4, leaf);
+    auto set_be32 = [](Val& ad, size_t off, uint32_t x) {
+      for (size_t i = 0; i < 4; ++i) {
+        const uint8_t byte = static_cast<uint8_t>(x >> (24 - 8 * i));
+        for (size_t b = 0; b < 8; ++b) {
+          ad.bits[8 * (off + i) + b] = Bit::konst((byte >> b) & 1);
+        }
+      }
+    };
     auto wots_adrs = [&](uint32_t type, uint32_t chain, uint32_t hash_addr) {
-      Val ad = adrs(layer, type, 0, chain, hash_addr);
-      put_be(ad, 4, 12, tree);
-      put_be(ad, 20, 4, leaf);
+      Val ad = wots_base;
+      set_be32(ad, 16, type);
+      set_be32(ad, 24, chain);
+      set_be32(ad, 28, hash_addr);
       return ad;
     };
 

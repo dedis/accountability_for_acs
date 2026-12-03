@@ -275,6 +275,7 @@ static inline void gf2_128_mul_wide(gf2_128_elt_t x, gf2_128_elt_t y,
 }  // namespace proofs
 #else
 
+namespace proofs {
 // Generic implementation assuming a 64x64->64 integer multiplier.
 struct gf2_128_elt_t {
   uint64_t l[2];
@@ -359,6 +360,7 @@ static inline void gf2_128_mul_wide(gf2_128_elt_t x, gf2_128_elt_t y,
   t[1] = clmul64(x.l[0] ^ x.l[1], y.l[0] ^ y.l[1]);
   t[1] = gf2_128_add(t[1], gf2_128_add(t[0], t[2]));
 }
+}  // namespace proofs
 
 #endif
 

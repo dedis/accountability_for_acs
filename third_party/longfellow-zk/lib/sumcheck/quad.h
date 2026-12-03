@@ -233,6 +233,8 @@ class Quad {
                     const Field& F) {
     if (v == F.zero()) {
       return F.mulf(beta, dot);
+    } else if (v == F.one()) {
+      return dot;
     } else {
       return mul_coefficient(v, dot, F);  // not upstream
     }

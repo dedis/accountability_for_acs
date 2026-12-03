@@ -99,7 +99,7 @@ class LCH14 {
     }
   }
 
-  size_t ntwiddles(size_t l) const { return k1 << (l - 1); }
+  size_t ntwiddles(size_t l) const { return l == 0 ? 0 : (k1 << (l - 1)); }
 
   // Notation from [DP24, Algorithm 2], except that we hardcode R=0
   // and add the coset parameter.

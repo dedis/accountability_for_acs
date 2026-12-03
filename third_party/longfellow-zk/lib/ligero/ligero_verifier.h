@@ -41,23 +41,26 @@ struct InterpolatesAt<
         nullptr, size_t(0), nullptr, nullptr, std::declval<const Field&>()))>>
     : std::true_type {};
 
-template <class Field, class InterpolatorFactory>
+template <class Field, class InterpolatorFactory, class Crypto = DefaultCrypto>
 class LigeroVerifier {
   using Elt = typename Field::Elt;
+  using HashType = typename Crypto::Hash;
 
  public:
-  static void receive_commitment(const LigeroCommitment<Field>& commitment,
-                                 Transcript& ts) {
+  static void receive_commitment(
+      const LigeroCommitment<Field, Crypto>& commitment,
+      TranscriptT<Crypto>& ts) {
     // P -> V
     LigeroTranscript<Field>::write_commitment(commitment, ts);
   }
 
   static bool verify(const char** why, const LigeroParam<Field>& p,
-                     const LigeroCommitment<Field>& commitment,
-                     const LigeroProof<Field>& proof, Transcript& ts, size_t nl,
-                     size_t nllterm,
+                     const LigeroCommitment<Field, Crypto>& commitment,
+                     const LigeroProof<Field, Crypto>& proof,
+                     TranscriptT<Crypto>& ts, size_t nl, size_t nllterm,
                      const LigeroLinearConstraint<Field> llterm[/*nllterm*/],
-                     const LigeroHash& hash_of_llterm, const Elt b[/*nl*/],
+                     const LigeroHashT<Crypto>& hash_of_llterm,
+                     const Elt b[/*nl*/],
                      const LigeroQuadraticConstraint lqc[/*nq*/],
                      const InterpolatorFactory& interpolator, const Field& F,
                      const LigeroProductRow<Field>* row = nullptr,
@@ -73,11 +76,12 @@ class LigeroVerifier {
   // vector one row at a time (LigeroRows). B holds the right-hand sides of
   // rows [0, UNITS.row_offset), UNITS.b those of the rows after.
   static bool verify(const char** why, const LigeroParam<Field>& p,
-                     const LigeroCommitment<Field>& commitment,
-                     const LigeroProof<Field>& proof, Transcript& ts, size_t nl,
+                     const LigeroCommitment<Field, Crypto>& commitment,
+                     const LigeroProof<Field, Crypto>& proof,
+                     TranscriptT<Crypto>& ts, size_t nl,
                      const LigeroTermSpan<Field> spans[], size_t nspans,
                      const LigeroUnitSpan<Field>& units,
-                     const LigeroHash& hash_of_llterm, const Elt b[],
+                     const LigeroHashT<Crypto>& hash_of_llterm, const Elt b[],
                      const LigeroQuadraticConstraint lqc[/*nq*/],
                      const InterpolatorFactory& interpolator, const Field& F,
                      const LigeroProductRow<Field>* row, size_t nrowp) {
@@ -147,9 +151,10 @@ class LigeroVerifier {
   // opening before it builds the linear constraints. TS is consumed; pass a
   // copy.
   static bool check_openings(const LigeroParam<Field>& p,
-                             const LigeroCommitment<Field>& commitment,
-                             const LigeroProof<Field>& proof, Transcript& ts,
-                             size_t nl, const LigeroHash& hash_of_llterm,
+                             const LigeroCommitment<Field, Crypto>& commitment,
+                             const LigeroProof<Field, Crypto>& proof,
+                             TranscriptT<Crypto>& ts, size_t nl,
+                             const LigeroHashT<Crypto>& hash_of_llterm,
                              const Field& F) {
     const Challenges ch(p, proof, ts, nl, hash_of_llterm, F);
     return subfield_check(p, proof, F) &&
@@ -169,9 +174,10 @@ class LigeroVerifier {
     std::vector<Elt> u_quad;
     std::vector<size_t> idx;
 
-    Challenges(const LigeroParam<Field>& p, const LigeroProof<Field>& proof,
-               Transcript& ts, size_t nl, const LigeroHash& hash_of_llterm,
-               const Field& F)
+    Challenges(const LigeroParam<Field>& p,
+               const LigeroProof<Field, Crypto>& proof,
+               TranscriptT<Crypto>& ts, size_t nl,
+               const LigeroHashT<Crypto>& hash_of_llterm, const Field& F)
         : u_ldt(p.nwqrow),
           alphal(nl),
           alphaq(p.nq),
@@ -217,7 +223,8 @@ class LigeroVerifier {
   // The opened elements of the rows hashed by subfield bytes lie in the
   // subfield (LigeroParam::nsub; not upstream).
   static bool subfield_check(const LigeroParam<Field>& p,
-                             const LigeroProof<Field>& proof, const Field& F) {
+                             const LigeroProof<Field, Crypto>& proof,
+                             const Field& F) {
     for (size_t i = p.iw; i < p.iw + p.nsub; ++i) {
       for (size_t j = 0; j < p.nreq; ++j) {
         if (!F.in_subfield(proof.req_at(i, j))) return false;
@@ -227,20 +234,20 @@ class LigeroVerifier {
   }
 
   static bool merkle_check(const LigeroParam<Field>& p,
-                           const LigeroCommitment<Field>& commitment,
-                           const LigeroProof<Field>& proof,
+                           const LigeroCommitment<Field, Crypto>& commitment,
+                           const LigeroProof<Field, Crypto>& proof,
                            const size_t idx[/*nreq*/], const Field& F) {
-    auto updhash = [&](size_t r, Hash& sha) {
+    auto updhash = [&](size_t r, HashType& sha) {
       LigeroCommon<Field>::column_hash(p, &proof.req_at(0, r), p.nreq, sha, F);
     };
 
-    return MerkleCommitmentVerifier::verify(p.block_enc - p.dblock,
-                                            commitment.root, proof.merkle, idx,
-                                            p.nreq, updhash);
+    return MerkleCommitmentVerifierT<Crypto>::verify(
+        p.block_enc - p.dblock, commitment.root, proof.merkle, idx, p.nreq,
+        updhash);
   }
 
   static bool low_degree_check(const LigeroParam<Field>& p,
-                               const LigeroProof<Field>& proof,
+                               const LigeroProof<Field, Crypto>& proof,
                                const size_t idx[/*nreq*/],
                                const Elt u_ldt[/*nrow*/],
                                const InterpolatorFactory& interpolator,
@@ -268,7 +275,7 @@ class LigeroVerifier {
   }
 
   static bool dot_check(const LigeroParam<Field>& p,
-                        const LigeroProof<Field>& proof,
+                        const LigeroProof<Field, Crypto>& proof,
                         const size_t idx[/*nreq*/],
                         const LigeroRows<Field>& rows,
                         const InterpolatorFactory& interpolator,
@@ -314,7 +321,7 @@ class LigeroVerifier {
   }
 
   static bool quadratic_check(const LigeroParam<Field>& p,
-                              const LigeroProof<Field>& proof,
+                              const LigeroProof<Field, Crypto>& proof,
                               const size_t idx[/*nreq*/],
                               const Elt u_quad[/*nqtriples*/],
                               const InterpolatorFactory& interpolator,

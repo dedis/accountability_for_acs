@@ -50,7 +50,7 @@ namespace proofs {
 // polynomials, and performs one multiplication per layer of the circuit. The
 // Hyrax paper makes a similar observation, but uses an elliptic-curve based
 // proof, whereas here we use the Ligero system.
-template <class Field, class ReedSolomonFactory>
+template <class Field, class ReedSolomonFactory, class Crypto = DefaultCrypto>
 class ZkProver : public ProverLayers<Field> {
   using super = ProverLayers<Field>;
   using typename super::bindings;
@@ -59,32 +59,34 @@ class ZkProver : public ProverLayers<Field> {
 
  public:
   // LOW_MEMORY (not upstream): the sumcheck works on packed layers and keeps
-  // every sqrt(layers)-th of them, evaluating the others again
-  // (ProverLayers::prove_low_memory), and the Ligero prover encodes the
-  // witness rows again instead of keeping them (LigeroProver). This trades
-  // time for the memory of large statements. Otherwise every layer and the
-  // encoded rows are kept, as upstream. The proof is the same.
+  // every STRIDE-th layer (0: ceil(sqrt(layers)), 1: every layer kept),
+  // evaluating the others again (ProverLayers::prove_low_memory), and the
+  // Ligero prover encodes the witness rows again instead of keeping them
+  // (LigeroProver). Otherwise every layer and the encoded rows are kept, as
+  // upstream. The proof is the same.
   ZkProver(const Circuit<Field>& CIRCUIT, const Field& F,
-           const ReedSolomonFactory& rs_factory, bool low_memory = false)
+           const ReedSolomonFactory& rs_factory, bool low_memory = false,
+           size_t stride = 0)
       : ProverLayers<Field>(F),
         c_(CIRCUIT),
         n_witness_(ZkCommon<Field>::num_witness(c_)),
         f_(F),
         rsf_(rs_factory),
         low_memory_(low_memory),
+        stride_(stride),
         pad_(c_.nl),
         lqc_(c_.nl),
         lp_(nullptr) {}
 
-  void commit(ZkProof<Field>& zkp, const Dense<Field>& W, Transcript& tp,
-              RandomEngine& rng) {
+  void commit(ZkProof<Field, Crypto>& zkp, const Dense<Field>& W,
+              TranscriptT<Crypto>& tp, RandomEngine& rng) {
     commit(zkp, PackedLayer<Field>(W, f_), tp, rng);
   }
 
   // Not upstream: commits to the private inputs of W, read in place from
   // the packed inputs (no copy of the witness), and to the pad.
-  void commit(ZkProof<Field>& zkp, const PackedLayer<Field>& W, Transcript& tp,
-              RandomEngine& rng) {
+  void commit(ZkProof<Field, Crypto>& zkp, const PackedLayer<Field>& W,
+              TranscriptT<Crypto>& tp, RandomEngine& rng) {
     log(INFO, "ZK Commit start");
     check(W.n0() == c_.nc && W.n1() == c_.ninputs,
           "inputs do not match the circuit");
@@ -107,7 +109,7 @@ class ZkProver : public ProverLayers<Field> {
     // nc * I + C, so the private inputs of all copies are contiguous from
     // npub_in * nc (ZkCommon::witness_index).
     const Committed committed{W, c_.npub_in * c_.nc, n_witness_, pad};
-    lp_ = std::make_unique<LigeroProver<Field, ReedSolomonFactory>>(
+    lp_ = std::make_unique<LigeroProver<Field, ReedSolomonFactory, Crypto>>(
         zkp.param, low_memory_);
     lp_->commit(zkp.com, tp, committed, subfield_boundary, &lqc_[0], rsf_,
                 rng, f_);
@@ -117,7 +119,8 @@ class ZkProver : public ProverLayers<Field> {
 
   // EXTRA: optional statement constraints on the private witness
   // (ZkCommon::ExtraConstraints, not upstream).
-  bool prove(ZkProof<Field>& zkp, const Dense<Field>& W, Transcript& tsp,
+  bool prove(ZkProof<Field, Crypto>& zkp, const Dense<Field>& W,
+             TranscriptT<Crypto>& tsp,
              const typename ZkCommon<Field>::ExtraConstraints* extra =
                  nullptr) {
     return prove(zkp, PackedLayer<Field>(W, f_), tsp, extra);
@@ -125,8 +128,8 @@ class ZkProver : public ProverLayers<Field> {
 
   // Not upstream: proves from the packed inputs W, which commit() received.
   // The public inputs are read from W.
-  bool prove(ZkProof<Field>& zkp, const PackedLayer<Field>& W,
-             Transcript& tsp,
+  bool prove(ZkProof<Field, Crypto>& zkp, const PackedLayer<Field>& W,
+             TranscriptT<Crypto>& tsp,
              const typename ZkCommon<Field>::ExtraConstraints* extra =
                  nullptr) {
     // One prove per commit: a second one would reuse the pads (not
@@ -143,18 +146,18 @@ class ZkProver : public ProverLayers<Field> {
     // Interpret W as public parameters, we only append
     // c_.npub_in elements of W to the transcript
     ZkCommon<Field>::initialize_sumcheck_fiat_shamir(tsp, c_, W, f_);
-    Transcript tst = tsp.clone();
+    TranscriptT<Crypto> tst = tsp.clone();
 
     // Run sumcheck to generate a padded proof. With LOW_MEMORY, from packed
-    // layers of which about sqrt(layers) are kept
+    // layers of which every stride_-th is kept
     // (ProverLayers::prove_low_memory; not upstream); otherwise from every
     // layer, evaluated and kept as upstream.
     bindings bnd;
     ProofAux<Field> aux(c_.nl);
-    TranscriptSumcheck<Field> tsts(tst, f_);
+    TranscriptSumcheck<Field, Crypto> tsts(tst, f_);
     if (low_memory_) {
       if (!super::prove_low_memory(&zkp.proof, &pad_, &c_, W, &aux, bnd, tsts,
-                                   f_)) {
+                                   f_, stride_)) {
         log(ERROR, "circuit evaluation failed or an output is nonzero");
         return false;
       }
@@ -200,9 +203,9 @@ class ZkProver : public ProverLayers<Field> {
     // has already been added to the transcript.
     // The sumcheck constraints follow from the transcript; the extra ones
     // are bound by their hash.
-    const LigeroHash hash_of_A =
-        extra != nullptr ? ZkCommon<Field>::extra_hash(*extra, f_)
-                         : LigeroHash{0xde, 0xad, 0xbe, 0xef};
+    const LigeroHashT<Crypto> hash_of_A =
+        extra != nullptr ? ZkCommon<Field>::template extra_hash<Crypto>(*extra, f_)
+                         : LigeroHashT<Crypto>{0xde, 0xad, 0xbe, 0xef};
     const LigeroTermSpan<Field> span{a.data(), a.size(), 0};
     lp->prove(zkp.com_proof, tsp, ci, &span, 1, units, hash_of_A, &lqc_[0],
               rsf_, f_, &row, 1);
@@ -214,41 +217,7 @@ class ZkProver : public ProverLayers<Field> {
   // Fill proof with random pad values for a given circuit. PAD receives the
   // committed pad elements (not upstream).
   void fill_pad(RandomEngine& rng, std::vector<Elt>& pad) {
-    for (size_t i = 0; i < c_.nl; ++i) {
-      for (size_t j = 0; j < c_.logc; ++j) {
-        for (size_t k = 0; k < 4; ++k) {
-          if (k != 1) {  // P(1) optimization
-            Elt r = rng.elt(f_);
-            pad_.l[i].cp[j].t_[k] = r;
-            pad.push_back(r);
-          } else {
-            pad_.l[i].cp[j].t_[k] = f_.zero();
-          }
-        }
-      }
-      for (size_t j = 0; j < c_.l[i].logw; ++j) {
-        for (size_t h = 0; h < 2; ++h) {
-          for (size_t k = 0; k < 3; ++k) {
-            if (k != 1) {  // P(1) optimization
-              Elt r = rng.elt(f_);
-              pad_.l[i].hp[h][j].t_[k] = r;
-              pad.push_back(r);
-            } else {
-              pad_.l[i].hp[h][j].t_[k] = f_.zero();
-            }
-          }
-        }
-      }
-      for (size_t k = 0; k < 2; ++k) {
-        Elt r = rng.elt(f_);
-        pad_.l[i].wc[k] = r;
-        pad.push_back(r);
-      }
-
-      // Commit to product of pads for product proof.
-      Elt rr = f_.mulf(pad_.l[i].wc[0], pad_.l[i].wc[1]);
-      pad.push_back(rr);
-    }
+    ZkCommon<Field>::fill_pad(c_, pad_, pad, rng, f_);
   }
 
   const Circuit<Field>& c_;
@@ -256,6 +225,7 @@ class ZkProver : public ProverLayers<Field> {
   const Field& f_;
   const ReedSolomonFactory& rsf_;
   const bool low_memory_;
+  const size_t stride_;
   Proof<Field> pad_;
 
   // The committed vector (not upstream): the private inputs of all copies,
@@ -269,7 +239,7 @@ class ZkProver : public ProverLayers<Field> {
     }
   };
   std::vector<LigeroQuadraticConstraint> lqc_;
-  std::unique_ptr<LigeroProver<Field, ReedSolomonFactory>> lp_;
+  std::unique_ptr<LigeroProver<Field, ReedSolomonFactory, Crypto>> lp_;
 };
 
 }  // namespace proofs

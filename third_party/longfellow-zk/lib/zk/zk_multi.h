@@ -86,8 +86,11 @@ class ZkMultiLayout {
   // The Ligero parameters of the committed vector. The witness rows are
   // hashed by subfield bytes (LigeroParam::nsub): every witness lies in the
   // subfield (checked by ZkMultiProver::commit), the pads do not.
+  template <class Crypto = DefaultCrypto>
   LigeroParam<Field> ligero_param(size_t rate, size_t req) const {
-    LigeroParam<Field> p(size_, nq_, rate, req);
+    LigeroParam<Field> p(
+        size_, nq_, rate, req,
+        typename LigeroParam<Field>::DigestBytes{Crypto::kDigestSize});
     p.hash_subfield_rows(nw_);
     return p;
   }
@@ -128,18 +131,20 @@ class ZkMultiLayout {
 };
 
 // The proof: the commitment, one sumcheck proof per part, the Ligero proof.
-template <class Field>
+template <class Field, class Crypto = DefaultCrypto>
 struct ZkMultiProof {
-  using Io = ZkProof<Field>;
+  using Io = ZkProof<Field, Crypto>;
 
   const ZkMultiLayout<Field>& lay;
   std::vector<Proof<Field>> proof;
   LigeroParam<Field> param;
-  LigeroCommitment<Field> com;
-  LigeroProof<Field> com_proof;
+  LigeroCommitment<Field, Crypto> com;
+  LigeroProof<Field, Crypto> com_proof;
 
   ZkMultiProof(const ZkMultiLayout<Field>& l, size_t rate, size_t req)
-      : lay(l), param(l.ligero_param(rate, req)), com_proof(&param) {
+      : lay(l),
+        param(l.template ligero_param<Crypto>(rate, req)),
+        com_proof(&param) {
     proof.reserve(l.parts());
     for (size_t p = 0; p < l.parts(); ++p) proof.emplace_back(l.circuit(p).nl);
   }
@@ -163,7 +168,7 @@ struct ZkMultiProof {
   }
 };
 
-template <class Field, class ReedSolomonFactory>
+template <class Field, class ReedSolomonFactory, class Crypto = DefaultCrypto>
 class ZkMultiProver : public ProverLayers<Field> {
   using super = ProverLayers<Field>;
   using typename super::bindings;
@@ -178,8 +183,8 @@ class ZkMultiProver : public ProverLayers<Field> {
 
   // Commits to the private inputs of every part (W[p]: all inputs of part
   // P, read in place) and to the pads. W must stay alive until prove().
-  void commit(ZkMultiProof<Field>& zkp, const Inputs& W, Transcript& tp,
-              RandomEngine& rng) {
+  void commit(ZkMultiProof<Field, Crypto>& zkp, const Inputs& W,
+              TranscriptT<Crypto>& tp, RandomEngine& rng) {
     check_inputs(W);
     pad_.clear();
     pad_.reserve(lay_.parts());
@@ -187,10 +192,10 @@ class ZkMultiProver : public ProverLayers<Field> {
     pads_.reserve(lay_.size() - lay_.num_witness());
     for (size_t p = 0; p < lay_.parts(); ++p) {
       pad_.emplace_back(lay_.circuit(p).nl);
-      fill_pad(lay_.circuit(p), pad_.back(), rng);
+      Common::fill_pad(lay_.circuit(p), pad_.back(), pads_, rng, f_);
     }
     const Committed committed{lay_, W, pads_};
-    lp_ = std::make_unique<LigeroProver<Field, ReedSolomonFactory>>(
+    lp_ = std::make_unique<LigeroProver<Field, ReedSolomonFactory, Crypto>>(
         zkp.param, /*low_memory=*/true);
     lp_->commit(zkp.com, tp, committed, lay_.num_witness(), lqc_.data(), rsf_,
                 rng, f_);
@@ -199,7 +204,8 @@ class ZkMultiProver : public ProverLayers<Field> {
 
   // Runs the sumcheck of every part and the Ligero proof. EXTRA: the
   // linear constraints between parts.
-  bool prove(ZkMultiProof<Field>& zkp, const Inputs& W, Transcript& tsp,
+  bool prove(ZkMultiProof<Field, Crypto>& zkp, const Inputs& W,
+             TranscriptT<Crypto>& tsp,
              const typename Common::ExtraConstraints& extra) {
     // One prove per commit: a second one would reuse the pads.
     check(lp_ != nullptr, "must run commit before prove");
@@ -218,10 +224,10 @@ class ZkMultiProver : public ProverLayers<Field> {
     for (size_t p = 0; p < lay_.parts(); ++p) {
       const Circuit<Field>& c = lay_.circuit(p);
       Common::initialize_sumcheck_fiat_shamir(tsp, c, *W[p], f_);
-      Transcript tst = tsp.clone();
+      TranscriptT<Crypto> tst = tsp.clone();
       bindings bnd;
       ProofAux<Field> aux(c.nl);
-      TranscriptSumcheck<Field> tsts(tst, f_);
+      TranscriptSumcheck<Field, Crypto> tsts(tst, f_);
       if (!super::prove_low_memory(&zkp.proof[p], &pad_[p], &c, *W[p], &aux,
                                    bnd, tsts, f_, lay_.stride(p))) {
         log(ERROR, "part %zu: evaluation failed or an output is nonzero", p);
@@ -243,8 +249,8 @@ class ZkMultiProver : public ProverLayers<Field> {
     ci += extra.b.size();
 
     lp->prove(zkp.com_proof, tsp, ci, &span, 1, units,
-              Common::extra_hash(extra, f_), lqc_.data(), rsf_, f_,
-              rows.data(), rows.size());
+              Common::template extra_hash<Crypto>(extra, f_), lqc_.data(), rsf_,
+              f_, rows.data(), rows.size());
     return true;
   }
 
@@ -273,45 +279,16 @@ class ZkMultiProver : public ProverLayers<Field> {
     }
   }
 
-  // ZkProver::fill_pad for circuit C: random pads into PAD, and the
-  // committed elements appended to pads_.
-  void fill_pad(const Circuit<Field>& c, Proof<Field>& pad, RandomEngine& rng) {
-    for (size_t i = 0; i < c.nl; ++i) {
-      for (size_t j = 0; j < c.logc; ++j) {
-        for (size_t k = 0; k < 4; ++k) {
-          const Elt r = k != 1 ? rng.elt(f_) : f_.zero();  // P(1) implied
-          pad.l[i].cp[j].t_[k] = r;
-          if (k != 1) pads_.push_back(r);
-        }
-      }
-      for (size_t j = 0; j < c.l[i].logw; ++j) {
-        for (size_t h = 0; h < 2; ++h) {
-          for (size_t k = 0; k < 3; ++k) {
-            const Elt r = k != 1 ? rng.elt(f_) : f_.zero();
-            pad.l[i].hp[h][j].t_[k] = r;
-            if (k != 1) pads_.push_back(r);
-          }
-        }
-      }
-      for (size_t k = 0; k < 2; ++k) {
-        pad.l[i].wc[k] = rng.elt(f_);
-        pads_.push_back(pad.l[i].wc[k]);
-      }
-      // The product of the claim pads, for the quadratic constraint.
-      pads_.push_back(f_.mulf(pad.l[i].wc[0], pad.l[i].wc[1]));
-    }
-  }
-
   const ZkMultiLayout<Field>& lay_;
   const Field& f_;
   const ReedSolomonFactory& rsf_;
   const std::vector<LigeroQuadraticConstraint> lqc_;
   std::vector<Proof<Field>> pad_;
   std::vector<Elt> pads_;
-  std::unique_ptr<LigeroProver<Field, ReedSolomonFactory>> lp_;
+  std::unique_ptr<LigeroProver<Field, ReedSolomonFactory, Crypto>> lp_;
 };
 
-template <class Field, class RSFactory>
+template <class Field, class RSFactory, class Crypto = DefaultCrypto>
 class ZkMultiVerifier {
   using Elt = typename Field::Elt;
   using Common = ZkCommon<Field>;
@@ -321,17 +298,19 @@ class ZkMultiVerifier {
   ZkMultiVerifier(const ZkMultiLayout<Field>& lay, const RSFactory& rsf,
                   size_t rate, size_t nreq, const Field& F)
       : lay_(lay),
-        param_(lay.ligero_param(rate, nreq)),
+        param_(lay.template ligero_param<Crypto>(rate, nreq)),
         lqc_(lay.lqc()),
         rsf_(rsf),
         f_(F) {}
 
-  void recv_commitment(const ZkMultiProof<Field>& zk, Transcript& t) const {
-    LigeroVerifier<Field, RSFactory>::receive_commitment(zk.com, t);
+  void recv_commitment(const ZkMultiProof<Field, Crypto>& zk,
+                       TranscriptT<Crypto>& t) const {
+    LigeroVerifier<Field, RSFactory, Crypto>::receive_commitment(zk.com, t);
   }
 
   // PUB[p]: exactly the public inputs of every copy of part P, packed.
-  bool verify(const ZkMultiProof<Field>& zk, const Inputs& pub, Transcript& tv,
+  bool verify(const ZkMultiProof<Field, Crypto>& zk, const Inputs& pub,
+              TranscriptT<Crypto>& tv,
               const typename Common::ExtraConstraints& extra) const {
     if (pub.size() != lay_.parts()) return false;
     for (size_t p = 0; p < lay_.parts(); ++p) {
@@ -345,24 +324,10 @@ class ZkMultiVerifier {
       log(INFO, "verifier: extra constraint index out of range");
       return false;
     }
-    const LigeroHash hash_of_A = Common::extra_hash(extra, f_);
+    const LigeroHashT<Crypto> hash_of_A =
+        Common::template extra_hash<Crypto>(extra, f_);
     size_t nrows = extra.b.size();
     for (size_t p = 0; p < lay_.parts(); ++p) nrows += lay_.circuit(p).nl + 1;
-
-    // Check the Merkle openings first, on a copy of the transcript.
-    {
-      Transcript probe = tv.clone();
-      for (size_t p = 0; p < lay_.parts(); ++p) {
-        const Circuit<Field>& c = lay_.circuit(p);
-        Common::initialize_sumcheck_fiat_shamir(probe, c, *pub[p], f_);
-        Common::replay_sumcheck(c, zk.proof[p], probe, f_);
-      }
-      if (!LigeroVerifier<Field, RSFactory>::check_openings(
-              param_, zk.com, zk.com_proof, probe, nrows, hash_of_A, f_)) {
-        log(INFO, "verifier: merkle_check failed");
-        return false;
-      }
-    }
 
     std::vector<LigeroLinearConstraint<Field>> A;
     std::vector<Elt> b;
@@ -389,7 +354,7 @@ class ZkMultiVerifier {
           "constraint rows");
 
     const char* why = "";
-    const bool ok = LigeroVerifier<Field, RSFactory>::verify(
+    const bool ok = LigeroVerifier<Field, RSFactory, Crypto>::verify(
         &why, param_, zk.com, zk.com_proof, tv, cn, &span, 1, units, hash_of_A,
         b.data(), lqc_.data(), rsf_, f_, rows.data(), rows.size());
     log(INFO, "verify done: %s", why);

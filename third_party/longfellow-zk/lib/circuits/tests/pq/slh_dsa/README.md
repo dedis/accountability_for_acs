@@ -25,36 +25,39 @@ circuit for all calls cannot be compiled. Instead:
   links: private bit = private bit of another copy (hash outputs, digest
   bits, indices, chained capacity), private bit = constant (PK.root, a zero
   checksum), or private bit = previous output bit XOR a data bit or constant
-  (later blocks; XOR is addition in GF(2^128), so the link is linear). The copies, public inputs and links depend only on the
+  (later blocks; XOR is addition in characteristic 2, so the link is linear). The copies, public inputs and links depend only on the
   parameter set, the public key, the context and the message length.
-- `slh_dsa_zk.h`: proves all copies at once (sumcheck over copies) and
-  checks the links as linear constraints on the committed witness.
+- `slh_dsa_zk.h`: proves all copies in multi-part chunks (`ZkMultiLayout`,
+  `kStepChunk = 4096`, `stride = 1`) over one Ligero commitment and checks
+  the links as linear constraints on the committed witness, splitting
+  general copies (`StepCircuit`) from one-block copies
+  (`OneBlockStepCircuit`, >98% of copies).
   `SlhDsaZk::Make` returns nullptr for a key or context of a wrong length
   or a message longer than `kMaxMessageBytes` (64 KiB, a limit on memory
   and time, not from FIPS 205); `Prove` returns false for a message or
   signature of a wrong length, as `Plan` does (FIPS 205 Alg. 24).
-- Proof soundness per NIST category (`SlhDsaZk<P, Z>`): `ZkCategory3`
-  (GF(2^256), 281 Ligero queries at rate 4, 48-byte digests) gives 192.1
-  bits for 192s and 192f; `ZkCategory5` (GF(2^384), 374 queries, 64-byte
-  digests) gives 256.4 bits for 256s and 256f. The digest size is fixed per
-  program, so `slh_dsa_zk_test` proves the category 3 sets and
-  `slh_dsa_zk_5_test` (same source, linked with `util64`) the category 5
-  sets. `zk/zk_soundness.h` computes the bits (sumcheck union bound; Ligero
-  code, linear and quadratic tests in the unique-decoding regime) and
+- Proof soundness per NIST category (`SlhDsaZk<P, Z, Crypto>`): `ZkCategory3`
+  (GF(2^256), 281 Ligero queries at rate 4, default `Shake256Crypto<48>`)
+  gives >192 bits for 192s and 192f; `ZkCategory5` (GF(2^384), 374 queries,
+  default `Shake256Crypto<64>`) gives >256 bits for 256s and 256f. The
+  `Crypto` policy parameter defaults to SHAKE256 and can be switched to e.g.
+  `Sha256Crypto` (SHA-2) or `Shake256Crypto<48/64>` (SHA-3) without macros.
+  `zk/zk_soundness.h` computes the bits (sumcheck union bound; Ligero code,
+  linear and quadratic tests in the unique-decoding regime) and
   `SlhDsaZk.Soundness` checks them.
 - Every input of the step circuit is a bit, so the circuit marks all inputs
   as subfield (GF(2^16)) elements (`begin_full_field` after the inputs): the
-  witness rows of the Ligero tableau take subfield randomness, and their
+  witness rows of the Ligero tableau take subfield randomness, hash into
+  Merkle leaves as 2-byte subfield elements (`hash_subfield_rows`), and their
   opened elements are sent in 2 bytes instead of 32 or 48. `Verify` checks
   the proof after serializing and parsing it.
-- One-block copies (`Plan` with `one_block`, `Layout1`,
-  `OneBlockStepCircuit`; used by the credential proofs, `../credential`): a
-  call of one block whose output is read only through R (F and H, more than
-  98% of the copies) has a zero capacity input and no committed output
-  state, and
-  only its first W = 3n + 32 block bytes can be private: 1,053 (n = 24) or
-  1,309 (n = 32) private inputs instead of 3,421 or 3,485. The relation is
-  that of the step circuit. `SlhDsaZk` keeps one circuit for all copies.
+- One-block copies (`Plan` with `one_block = true`, `Layout1`,
+  `OneBlockStepCircuit`): a call of one block whose output is read only
+  through R (F and H, more than 98% of the copies) has a zero capacity input
+  and no committed output state, and only its first W = 3n + 32 block bytes
+  can be private: 1,053 (n = 24) or 1,309 (n = 32) private inputs instead of
+  3,421 or 3,485. Both `SlhDsaZk` and the credential proofs (`../credential`)
+  use this split.
 
 Changes to this copy of Longfellow outside this directory:
 
@@ -159,21 +162,18 @@ with 625 KB and 743 KB.
   (32 or 48 bytes) for the few other rows. The row length is limited by the 16-bit subfield
   of GF(2^128) (`block_enc` < 2^16), so the number of rows grows with the
   witness: 3,421 (n = 24) or 3,485 (n = 32) private inputs per copy.
-- Each copy has about 70,000 wires; all but 100 per layer are 0 or 1 in
-  every copy, so the packed layers of a 256f proof take about 0.9 GB instead
-  of 18.4 GB (with GF(2^128)). No layer is unpacked at full size: the
-  sumcheck holds one layer with half the copies (4.3 GB for 256f). The
-  Ligero prover keeps row inputs instead of the encoded tableau, and the
-  input binding is one product row instead of 62 M terms. The inputs are
-  filled packed (one bit per input and copy: 12.6 MB for 256f instead of
-  4.8 GB); the prover reads the witness and the public inputs from them in
-  place, and the verifier takes the public inputs packed. The peak is now
-  the sumcheck: the packed layers and the half-copy buffer (256f: 9.4 GB
-  footprint, 6.3 GB resident). The 512-bit capacity
-  input (in place of a 1,600-bit previous state) cut proofs by 23%. The
-  `eval_quad` shortcuts made proving 1.6 to 1.8 times faster; evaluation
-  from the packed layers made it 1.2 times faster again; making its time
-  independent of the bit values cost 11%.
+- Each copy has about 70,000 wires; all but 100 per layer (0 in
+  `OneBlockStepCircuit`) are 0 or 1 in every copy, so the packed layers take
+  far less memory than dense field elements. No layer is unpacked at full
+  size: the sumcheck holds one layer with a quarter of the copies per part
+  (`kStepChunk = 4096`). The Ligero prover keeps row inputs instead of the
+  encoded tableau, and the input binding is one product row per part. The
+  inputs are filled packed (one bit per input and copy); the prover reads the
+  witness and the public inputs from them in place, and the verifier takes
+  the public inputs packed. The 512-bit capacity input (in place of a
+  1,600-bit previous state) cut proofs by 23%. The `eval_quad` shortcuts made
+  proving 1.6 to 1.8 times faster; evaluation from the packed layers made it
+  1.2 times faster again.
 - Peak memory is the footprint, which also counts memory macOS compressed or
   the allocator has not returned; the resident peak is close (256f: 9.0 GB
   resident, 8.9 GB footprint).

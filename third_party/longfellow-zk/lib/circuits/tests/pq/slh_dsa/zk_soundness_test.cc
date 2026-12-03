@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <set>
 #include <utility>
 #include <vector>
 
@@ -536,12 +535,13 @@ void padding_copies(const S& s) {
       auto r = malicious_prove(s, nc, *wreal, *wfull, nullptr, &ok);
       ASSERT_TRUE(ok);
       bool v = verify(s, r, *pub);
-      printf("%s nc=%zu n2=%zu mode=%d accepted=%d\n", s.name, nc, n2, mode,
-             v);
       // mode 0 is an honest proof; mode 1 is a true statement with junk
       // padding; modes 2, 3 are false statements.
-      if (mode == 0) EXPECT_TRUE(v);
-      if (mode >= 2) EXPECT_FALSE(v);
+      if (mode == 0) {
+        EXPECT_TRUE(v) << s.name << " nc=" << nc << " mode=" << mode;
+      } else {
+        EXPECT_FALSE(v) << s.name << " nc=" << nc << " mode=" << mode;
+      }
     }
   }
   reset_hooks<S>();
@@ -552,6 +552,7 @@ void padding_copies(const S& s) {
 // inputs, eval_circuit, prove), byte for byte.
 template <class S>
 void same_proof_as_dense(const S& s) {
+  reset_hooks<S>();
   using Field = typename S::Field;
   for (size_t nc : {1, 3, 64, 65}) {
     auto in = make_inst(s.F, nc);
@@ -560,10 +561,11 @@ void same_proof_as_dense(const S& s) {
     std::vector<uint8_t> bytes[2];
     for (int k = 0; k < 2; ++k) {
       ZkProof<Field> proof(*circuit, kRate, kQueries);
-      Transcript rng((uint8_t*)"rng", 3);
-      Transcript tp((uint8_t*)"soundness", 9);
+      Transcript rng(reinterpret_cast<const uint8_t*>("rng"), 3);
+      Transcript tp(reinterpret_cast<const uint8_t*>("soundness"), 9);
       if (k == 0) {
-        ZkProver<Field, typename S::RSFactory> prover(*circuit, s.F, s.rsf);
+        ZkProver<Field, typename S::RSFactory> prover(
+            *circuit, s.F, s.rsf, /*low_memory=*/true);
         const PackedLayer<Field> packed(*w, s.F);
         prover.commit(proof, packed, tp, rng);
         ASSERT_TRUE(prover.prove(proof, packed, tp));

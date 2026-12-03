@@ -43,14 +43,19 @@ namespace proofs {
 // An earlier experiment implemented the IO methods using protobuf parsing.
 // Despite applying techniques like arena allocation, those methods required
 // an order of magnitude more time.
-template <class Field>
+template <class Field, class Crypto = DefaultCrypto>
 struct ZkProof {
  public:
+  using DigestType = DigestT<Crypto>;
+  using NonceType = MerkleNonceT<Crypto>;
+  using CommitmentType = LigeroCommitment<Field, Crypto>;
+  using LigeroProofType = LigeroProof<Field, Crypto>;
+
   const Circuit<Field> &c;
   Proof<Field> proof;
   LigeroParam<Field> param;
-  LigeroCommitment<Field> com;
-  LigeroProof<Field> com_proof;
+  CommitmentType com;
+  LigeroProofType com_proof;
 
   // The max run length is 2^25, in order to prevent overflow issues on 32b
   // machines when performing length calculations during serialization.
@@ -60,31 +65,52 @@ struct ZkProof {
 
   typedef typename Field::Elt Elt;
 
+  static LigeroParam<Field> make_param(const Circuit<Field> &c, size_t rate,
+                                       size_t req) {
+    LigeroParam<Field> p(
+        ZkCommon<Field>::num_witness(c) + ZkCommon<Field>::pad_size(c), c.nl,
+        rate, req, typename LigeroParam<Field>::DigestBytes{Crypto::kDigestSize});
+    if (c.subfield_boundary >= c.npub_in) {
+      p.hash_subfield_rows((c.subfield_boundary - c.npub_in) * c.nc);
+    }
+    return p;
+  }
+
+  static LigeroParam<Field> make_param(const Circuit<Field> &c, size_t rate,
+                                       size_t req, size_t block_enc) {
+    LigeroParam<Field> p(
+        ZkCommon<Field>::num_witness(c) + ZkCommon<Field>::pad_size(c), c.nl,
+        rate, req, block_enc,
+        typename LigeroParam<Field>::DigestBytes{Crypto::kDigestSize});
+    if (c.subfield_boundary >= c.npub_in) {
+      p.hash_subfield_rows((c.subfield_boundary - c.npub_in) * c.nc);
+    }
+    return p;
+  }
+
   explicit ZkProof(const Circuit<Field> &c, size_t rate, size_t req)
       : c(c),
         proof(c.nl),
-        param(ZkCommon<Field>::num_witness(c) + ZkCommon<Field>::pad_size(c),
-              c.nl, rate, req),
+        param(make_param(c, rate, req)),
         com_proof(&param) {}
 
   explicit ZkProof(const Circuit<Field> &c, size_t rate, size_t req,
                    size_t block_enc)
       : c(c),
         proof(c.nl),
-        param(ZkCommon<Field>::num_witness(c) + ZkCommon<Field>::pad_size(c),
-              c.nl, rate, req, block_enc),
+        param(make_param(c, rate, req, block_enc)),
         com_proof(&param) {}
 
   // Maximum size of the proof in bytes. The actual size will be smaller
   // because the Merkle proof is batched.
   size_t size() const {
-    return Digest::kLength +
+    return DigestType::kLength +
 
            proof.size() * Field::kBytes +
 
            com_proof.block * 2 * Field::kBytes +
            com_proof.nreq * com_proof.nrow * Field::kBytes +
-           com_proof.nreq * com_proof.mc_pathlen * Digest::kLength;
+           com_proof.nreq * com_proof.mc_pathlen * DigestType::kLength;
   }
 
   void write(std::vector<uint8_t> &buf, const Field &F) const {
@@ -147,12 +173,12 @@ struct ZkProof {
     }
   }
 
-  static void write_com(const LigeroCommitment<Field> &com0,
+  static void write_com(const CommitmentType &com0,
                         std::vector<uint8_t> &buf, const Field &F) {
-    buf.insert(buf.end(), com0.root.data, com0.root.data + Digest::kLength);
+    buf.insert(buf.end(), com0.root.data, com0.root.data + DigestType::kLength);
   }
 
-  static void write_com_proof(const LigeroProof<Field> &pr,
+  static void write_com_proof(const LigeroProofType &pr,
                               std::vector<uint8_t> &buf, const Field &F) {
     for (size_t i = 0; i < pr.block; ++i) {
       write_elt(pr.y_ldt[i], buf, F);
@@ -216,12 +242,12 @@ struct ZkProof {
     buf.insert(buf.end(), tmp, tmp + Field::kSubFieldBytes);
   }
 
-  static void write_digest(const Digest &x, std::vector<uint8_t> &buf) {
-    buf.insert(buf.end(), x.data, x.data + Digest::kLength);
+  static void write_digest(const DigestType &x, std::vector<uint8_t> &buf) {
+    buf.insert(buf.end(), x.data, x.data + DigestType::kLength);
   }
 
-  static void write_nonce(const MerkleNonce &x, std::vector<uint8_t> &buf) {
-    buf.insert(buf.end(), x.bytes, x.bytes + MerkleNonce::kLength);
+  static void write_nonce(const NonceType &x, std::vector<uint8_t> &buf) {
+    buf.insert(buf.end(), x.bytes, x.bytes + NonceType::kLength);
   }
 
   // Assumption is that all of the sizes of arrays that are part of proofs
@@ -282,14 +308,13 @@ struct ZkProof {
     return true;
   }
 
-  static bool read_com(LigeroCommitment<Field> &com0, ReadBuffer &buf,
-                       const Field &F) {
-    if (!buf.have(Digest::kLength)) return false;
+  static bool read_com(CommitmentType &com0, ReadBuffer &buf, const Field &F) {
+    if (!buf.have(DigestType::kLength)) return false;
     read_digest(buf, com0.root);
     return true;
   }
 
-  static bool read_com_proof(LigeroProof<Field> &pr, ReadBuffer &buf,
+  static bool read_com_proof(LigeroProofType &pr, ReadBuffer &buf,
                              const Field &F) {
     if (!buf.have(pr.block * Field::kBytes)) return false;
     for (size_t i = 0; i < pr.block; ++i) {
@@ -331,7 +356,7 @@ struct ZkProof {
       }
     }
 
-    if (!buf.have(pr.nreq * MerkleNonce::kLength)) return false;
+    if (!buf.have(pr.nreq * NonceType::kLength)) return false;
     for (size_t i = 0; i < pr.nreq; ++i) {
       read_nonce(buf, pr.merkle.nonce[i]);
     }
@@ -380,7 +405,7 @@ struct ZkProof {
 
     // Merkle proofs of length < NREQ are not valid in the zk proof setting.
     if (sz < pr.nreq || sz >= kMaxNumDigests) return false;  // avoid overflow
-    if (!buf.have(sz * Digest::kLength)) return false;
+    if (!buf.have(sz * DigestType::kLength)) return false;
 
     // Sanity check, the proof should never be larger than this.
     // That value should always fit into memory, so this check aims to avoid
@@ -403,12 +428,12 @@ struct ZkProof {
     return F.of_bytes_subfield(buf.next(Field::kSubFieldBytes));
   }
 
-  static void read_digest(ReadBuffer &buf, Digest &x) {
-    buf.next(Digest::kLength, x.data);
+  static void read_digest(ReadBuffer &buf, DigestType &x) {
+    buf.next(DigestType::kLength, x.data);
   }
 
-  static void read_nonce(ReadBuffer &buf, MerkleNonce &x) {
-    buf.next(MerkleNonce::kLength, x.bytes);
+  static void read_nonce(ReadBuffer &buf, NonceType &x) {
+    buf.next(NonceType::kLength, x.bytes);
   }
 
   static size_t read_size(ReadBuffer &buf) {

@@ -22,7 +22,7 @@
 
 namespace proofs {
 static uint64_t rotl(uint64_t x, size_t b) {
-  return (x << b) | (x >> (64 - b));
+  return b == 0 ? x : ((x << b) | (x >> (64 - b)));
 }
 
 void Sha3Reference::keccak_f_1600_DEBUG_ONLY(uint64_t A[5][5]) {

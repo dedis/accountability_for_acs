@@ -79,9 +79,6 @@ void ExpectSameProof(const S& s, Kind kind, size_t nw, size_t nq, bool sub,
     W[nw - 1 - k] = F.mulf(W[k], W[k + 1]);
   }
   subfield_boundary = std::min(subfield_boundary, nw - nq);
-  for (size_t i = 0; i < subfield_boundary; ++i) {
-    if (!F.in_subfield(W[i])) subfield_boundary = i;
-  }
 
   // Linear constraints A W = b with random coefficients, and one product
   // row (LigeroProductRow; not upstream) given to the reference prover as
@@ -91,9 +88,9 @@ void ExpectSameProof(const S& s, Kind kind, size_t nw, size_t nq, bool sub,
   std::vector<Elt> rhs(nl, F.zero());
   for (size_t c = 0; c + 1 < nl; ++c) {
     for (size_t t = 0; t < 40; ++t) {
-      uint8_t idx[4];
-      gen.bytes(idx, 4);
-      const size_t w = (idx[0] | idx[1] << 8 | idx[2] << 16) % nw;
+      uint8_t idx[3];
+      gen.bytes(idx, 3);
+      const size_t w = (idx[0] | (size_t(idx[1]) << 8) | (size_t(idx[2]) << 16)) % nw;
       const Elt k = gen.elt(F);
       a.push_back(Llc{c, w, k});
       F.add(rhs[c], F.mulf(k, W[w]));

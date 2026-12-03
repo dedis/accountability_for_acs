@@ -38,7 +38,7 @@ namespace proofs {
 // commitments, or run other protocols between the recv_commitment and verify
 // calls. This allows composing two proofs in parallel.
 // To support this, the interface to both accepts a raw Transcript.
-template <class Field, class RSFactory>
+template <class Field, class RSFactory, class Crypto = DefaultCrypto>
 class ZkVerifier {
   using Elt = typename Field::Elt;
 
@@ -47,7 +47,7 @@ class ZkVerifier {
                       size_t rate, size_t nreq, const Field& F)
       : circ_(c),
         n_witness_(ZkCommon<Field>::num_witness(c)),
-        param_(n_witness_ + ZkCommon<Field>::pad_size(c), c.nl, rate, nreq),
+        param_(ZkProof<Field, Crypto>::make_param(c, rate, nreq)),
         lqc_(c.nl),
         rsf_(rsf),
         f_(F) {
@@ -59,8 +59,7 @@ class ZkVerifier {
                       const Field& F)
       : circ_(c),
         n_witness_(ZkCommon<Field>::num_witness(c)),
-        param_(n_witness_ + ZkCommon<Field>::pad_size(c), c.nl, rate, nreq,
-               block_enc),
+        param_(ZkProof<Field, Crypto>::make_param(c, rate, nreq, block_enc)),
         lqc_(c.nl),
         rsf_(rsf),
         f_(F) {
@@ -72,9 +71,10 @@ class ZkVerifier {
   static size_t copies(const PackedLayer<Field>& d) { return d.n0(); }
   static size_t wires(const PackedLayer<Field>& d) { return d.n1(); }
 
-  void recv_commitment(const ZkProof<Field>& zk, Transcript& t) const {
+  void recv_commitment(const ZkProof<Field, Crypto>& zk,
+                       TranscriptT<Crypto>& t) const {
     log(INFO, "verifier: recv commit");
-    LigeroVerifier<Field, RSFactory>::receive_commitment(zk.com, t);
+    LigeroVerifier<Field, RSFactory, Crypto>::receive_commitment(zk.com, t);
   }
 
   // Verifies the proof. PUB holds exactly the public inputs of every copy
@@ -82,7 +82,8 @@ class ZkVerifier {
   // (not upstream). EXTRA: the statement constraints the prover used (not
   // upstream).
   template <class Pub>
-  bool verify(const ZkProof<Field>& zk, const Pub& pub, Transcript& tv,
+  bool verify(const ZkProof<Field, Crypto>& zk, const Pub& pub,
+              TranscriptT<Crypto>& tv,
               const typename ZkCommon<Field>::ExtraConstraints* extra =
                   nullptr) const {
     log(INFO, "verifier: verify");
@@ -97,25 +98,14 @@ class ZkVerifier {
 
     ZkCommon<Field>::initialize_sumcheck_fiat_shamir(tv, circ_, pub, f_);
 
-    const LigeroHash hash_of_A =
-        extra != nullptr ? ZkCommon<Field>::extra_hash(*extra, f_)
-                         : LigeroHash{0xde, 0xad, 0xbe, 0xef};
+    const LigeroHashT<Crypto> hash_of_A =
+        extra != nullptr ? ZkCommon<Field>::template extra_hash<Crypto>(*extra, f_)
+                         : LigeroHashT<Crypto>{0xde, 0xad, 0xbe, 0xef};
     const size_t nrows = circ_.nl + 1 + (extra != nullptr ? extra->b.size() : 0);
 
-    // Not upstream: check the Merkle openings on a copy of the transcript
-    // first, so that a bad commitment or opening is rejected before the
-    // constraint list (up to 2 GB) is built.
-    {
-      Transcript probe = tv.clone();
-      ZkCommon<Field>::replay_sumcheck(circ_, zk.proof, probe, f_);
-      if (!LigeroVerifier<Field, RSFactory>::check_openings(
-              param_, zk.com, zk.com_proof, probe, nrows, hash_of_A, f_)) {
-        log(INFO, "verifier: merkle_check failed");
-        return false;
-      }
-    }
-
-    // Derive constraints on the witness.
+    // Derive compact sumcheck constraints on the witness (O(num_terms(circ)),
+    // ~few hundred KB; LigeroVerifier::verify checks subfield and Merkle
+    // openings before building LigeroRows or running dot_check).
     using Llc = LigeroLinearConstraint<Field>;
     std::vector<Llc> A;
     std::vector<Elt> b;
@@ -134,7 +124,7 @@ class ZkVerifier {
 
     const char* why = "";
     const LigeroTermSpan<Field> span{A.data(), A.size(), 0};
-    bool ok = LigeroVerifier<Field, RSFactory>::verify(
+    bool ok = LigeroVerifier<Field, RSFactory, Crypto>::verify(
         &why, param_, zk.com, zk.com_proof, tv, cn, &span, 1, units, hash_of_A,
         b.data(), &lqc_[0], rsf_, f_, &row, 1);
 

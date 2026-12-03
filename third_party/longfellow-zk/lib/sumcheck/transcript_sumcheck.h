@@ -28,7 +28,7 @@ Fiat-Shamir abstraction for sumcheck protocol.
 This class takes wraps a transcript object and provides the interface for
 sumcheck challenge and response.
 */
-template <typename Field>
+template <typename Field, class Crypto = DefaultCrypto>
 class TranscriptSumcheck {
   using Elt = typename Field::Elt;
   using CPoly = typename Proof<Field>::CPoly;
@@ -36,7 +36,7 @@ class TranscriptSumcheck {
   static constexpr size_t kMaxBindings = Proof<Field>::kMaxBindings;
 
  public:
-  explicit TranscriptSumcheck(Transcript& ts, const Field& F)
+  explicit TranscriptSumcheck(TranscriptT<Crypto>& ts, const Field& F)
       : ts_(ts), f_(F) {}
 
   void write_input(const Dense<Field>* X) {
@@ -77,7 +77,7 @@ class TranscriptSumcheck {
       }
     }
   }
-  Transcript& ts_;
+  TranscriptT<Crypto>& ts_;
   const Field& f_;
 };
 }  // namespace proofs

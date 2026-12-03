@@ -165,8 +165,18 @@ struct LigeroParam {
   // parameter. This optimization can now be performed offline and stored as
   // a parameter in ZkSpecStruct.
   // TODO(shelat): Remove this constructor once version 3 is deprecated.
-  LigeroParam(size_t nw, size_t nq, size_t rateinv, size_t nreq)
-      : nw(nw), nq(nq), rateinv(rateinv), nreq(nreq) {
+  struct DigestBytes {
+    size_t n;
+  };
+  size_t digest_bytes = kHashDigestSize;  // for layout() size heuristic
+
+  LigeroParam(size_t nw, size_t nq, size_t rateinv, size_t nreq,
+              DigestBytes digest_len = {kHashDigestSize})
+      : nw(nw),
+        nq(nq),
+        rateinv(rateinv),
+        nreq(nreq),
+        digest_bytes(digest_len.n) {
     r = nreq;
 
     size_t min_proof_size = SIZE_MAX;
@@ -188,9 +198,14 @@ struct LigeroParam {
   }
 
   // Constructor that accepts a pre-computed block_enc.
-  LigeroParam(size_t nw, size_t nq, size_t rateinv, size_t nreq,
-              size_t be)
-      : nw(nw), nq(nq), rateinv(rateinv), nreq(nreq), block_enc(be) {
+  LigeroParam(size_t nw, size_t nq, size_t rateinv, size_t nreq, size_t be,
+              DigestBytes digest_len = {kHashDigestSize})
+      : nw(nw),
+        nq(nq),
+        rateinv(rateinv),
+        nreq(nreq),
+        block_enc(be),
+        digest_bytes(digest_len.n) {
     r = nreq;
     check(layout(block_enc) < SIZE_MAX, "block_enc too large");
     sanity();
@@ -287,12 +302,12 @@ struct LigeroParam {
     uint64_t sz = 0;
 
     // commitment
-    sz += sizeof(Digest);
+    sz += static_cast<uint64_t>(digest_bytes);
 
     // Merkle openings, approximated because the exact # of leaves depends
     // on the random coins.
     sz += static_cast<uint64_t>(mc_pathlen) / 2 * static_cast<uint64_t>(nreq) *
-          static_cast<uint64_t>(Digest::kLength);
+          static_cast<uint64_t>(digest_bytes);
 
     // y_ldt
     sz += static_cast<uint64_t>(block) * static_cast<uint64_t>(Field::kBytes);
@@ -307,8 +322,7 @@ struct LigeroParam {
           static_cast<uint64_t>(Field::kBytes);
 
     // nonces
-    sz += static_cast<uint64_t>(nreq) *
-          static_cast<uint64_t>(MerkleNonce::kLength);
+    sz += static_cast<uint64_t>(nreq) * static_cast<uint64_t>(digest_bytes);
 
     // req.   Assume optimistically that all elements are in the subfield.
     sz += static_cast<uint64_t>(nrow) * static_cast<uint64_t>(nreq) *
@@ -330,12 +344,12 @@ struct LigeroParam {
   }
 };
 
-template <class Field>
+template <class Field, class Crypto = DefaultCrypto>
 struct LigeroCommitment {
-  Digest root;
+  DigestT<Crypto> root;
 };
 
-template <class Field>
+template <class Field, class Crypto = DefaultCrypto>
 struct LigeroProof {
   using Elt = typename Field::Elt;
   explicit LigeroProof(const LigeroParam<Field> *p)
@@ -368,7 +382,7 @@ struct LigeroProof {
   // The middle part [w] of y_quad is zero and not transmitted.
   std::vector<Elt> y_quad_2;  // [dblock - block] last part of y_quad
   std::vector<Elt> req;       // [nrow, nreq]
-  MerkleProof merkle;
+  MerkleProofT<Crypto> merkle;
 
   Elt &req_at(size_t i, size_t j) { return req[i * nreq + j]; }
   const Elt &req_at(size_t i, size_t j) const { return req[i * nreq + j]; }
@@ -489,8 +503,9 @@ class LigeroCommon {
   // Hashes the column X (row I at X[I * INCX]) into SHA, a subfield row
   // (LigeroParam::nsub) by its subfield bytes, which it must have, the
   // other rows by their field bytes, in one update.
+  template <class HashT>
   static void column_hash(const LigeroParam<Field> &p, const Elt x[], size_t incx,
-                          Hash &sha, const Field &F) {
+                          HashT &sha, const Field &F) {
     std::vector<uint8_t> buf(p.nsub * Field::kSubFieldBytes +
                              (p.nrow - p.nsub) * Field::kBytes);
     uint8_t *b = buf.data();
@@ -510,10 +525,13 @@ class LigeroCommon {
 // A struct representing the hash of llterms.  It is really the
 // same as Digest, but in theory Ligero should exist independently
 // of the Merkle tree.
-struct LigeroHash {
-  static constexpr size_t kLength = kHashDigestSize;
+template <class Crypto = DefaultCrypto>
+struct LigeroHashT {
+  static constexpr size_t kLength = Crypto::kDigestSize;
   uint8_t bytes[kLength];
 };
+
+using LigeroHash = LigeroHashT<DefaultCrypto>;
 
 // Linear-constraint terms whose rows start at ROW_OFFSET (not upstream): a
 // statement can pass its terms without copying them into one list.
@@ -572,32 +590,34 @@ class LigeroRows {
       first_.push_back(nllc_);
       nllc_ += sp.n;
     }
-    proofs::check(nllc_ + units.n < (size_t(1) << 32), "too many terms");
+    const size_t ntotal = nllc_ + units.n;
+    proofs::check(ntotal < (size_t(1) << 32), "too many terms");
+    // Cache term row indices to avoid dividing term.w / p.w twice per term.
+    std::vector<uint32_t> term_row(ntotal);
+    size_t idx = 0;
     for (const auto &sp : spans_) {
       for (size_t t = 0; t < sp.n; ++t) {
         const Llc &term = sp.a[t];
         proofs::check(term.w < p.nw, "term.w < p.nw");
         proofs::check(term.c + sp.row_offset < nl, "term.c < nl");
-        ++start_[term.w / p.w + 1];
+        const size_t r = term.w / p.w;
+        term_row[idx++] = static_cast<uint32_t>(r);
+        ++start_[r + 1];
       }
     }
     for (size_t t = 0; t < units.n; ++t) {
       const LigeroUnitTerm &term = units.a[t];
       proofs::check(term.w < p.nw, "term.w < p.nw");
       proofs::check(term.c + units.row_offset < nl, "term.c < nl");
-      ++start_[term.w / p.w + 1];
+      const size_t r = term.w / p.w;
+      term_row[idx++] = static_cast<uint32_t>(r);
+      ++start_[r + 1];
     }
     for (size_t i = 0; i < p.nwqrow; ++i) start_[i + 1] += start_[i];
-    order_.resize(nllc_ + units.n);
+    order_.resize(ntotal);
     std::vector<size_t> next(start_.begin(), start_.end() - 1);
-    for (size_t k = 0; k < spans_.size(); ++k) {
-      for (size_t t = 0; t < spans_[k].n; ++t) {
-        order_[next[spans_[k].a[t].w / p.w]++] =
-            static_cast<uint32_t>(first_[k] + t);
-      }
-    }
-    for (size_t t = 0; t < units.n; ++t) {
-      order_[next[units.a[t].w / p.w]++] = static_cast<uint32_t>(nllc_ + t);
+    for (size_t id = 0; id < ntotal; ++id) {
+      order_[next[term_row[id]]++] = static_cast<uint32_t>(id);
     }
     for (size_t k = 0; k < nprow_; ++k) {
       proofs::check(prow_[k].c < nl, "row->c < nl");
@@ -636,8 +656,9 @@ class LigeroRows {
         const size_t ui = j / nv;
         const Elt s = f_.mulf(pr.u[ui], alphal_[pr.c]);
         const size_t stop = std::min(jend, (ui + 1) * nv);
-        for (; j < stop; ++j) {
-          f_.add(out[pr.first + j - lo], f_.mulf(s, pr.v[j % nv]));
+        size_t vj = j - ui * nv;
+        for (; j < stop; ++j, ++vj) {
+          f_.add(out[pr.first + j - lo], f_.mulf(s, pr.v[vj]));
         }
       }
     }

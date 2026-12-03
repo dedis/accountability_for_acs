@@ -30,25 +30,33 @@ namespace proofs {
 /*
 FSPRF and Transcript together used implement the Fiat-Shamir transform.
 */
-class FSPRF  {
+template <class Crypto = DefaultCrypto>
+class FSPRFT {
  public:
-  explicit FSPRF(const uint8_t key[PRF::kKeySize])
-      : prf_(key), nblock_(0), rdptr_(PRF::kOutputSize) {}
+  using Prf = typename Crypto::PRF;
+
+  explicit FSPRFT(const uint8_t key[Prf::kKeySize])
+      : prf_(key), nblock_(0), rdptr_(Prf::kOutputSize) {}
 
   // Disable copy for good measure.
-  explicit FSPRF(const FSPRF&) = delete;
-  FSPRF& operator=(const FSPRF&) = delete;
+  explicit FSPRFT(const FSPRFT&) = delete;
+  FSPRFT& operator=(const FSPRFT&) = delete;
 
   // Maximum number of blocks that can be generated using a 128-bit PRF.
   // The limit is 2^64, but 2^40 suffices for our application.
   constexpr static uint64_t kMaxBlocks = 0x10000000000;
 
   void bytes(uint8_t buf[/*n*/], size_t n) {
-    while (n-- > 0) {
-      if (rdptr_ == PRF::kOutputSize) {
+    while (n > 0) {
+      if (rdptr_ == Prf::kOutputSize) {
         refill();
       }
-      *buf++ = saved_[rdptr_++];
+      const size_t avail = Prf::kOutputSize - rdptr_;
+      const size_t take = n < avail ? n : avail;
+      std::memcpy(buf, &saved_[rdptr_], take);
+      buf += take;
+      rdptr_ += take;
+      n -= take;
     }
   }
 
@@ -61,46 +69,53 @@ class FSPRF  {
     rdptr_ = 0;
   }
 
-  PRF prf_;
+  Prf prf_;
   uint64_t nblock_;
   size_t rdptr_;       // read pointer into saved[]
-  uint8_t saved_[PRF::kOutputSize];  // saved pseudo-random bytes
+  uint8_t saved_[Prf::kOutputSize];  // saved pseudo-random bytes
 };
 
-class Transcript : public RandomEngine {
+using FSPRF = FSPRFT<DefaultCrypto>;
+
+template <class Crypto = DefaultCrypto>
+class TranscriptT : public RandomEngine {
   enum { TAG_BSTR = 0, TAG_FIELD_ELEM = 1, TAG_ARRAY = 2 };
 
  public:
+  using CryptoType = Crypto;
+  using HashType = typename Crypto::Hash;
+  using PrfType = typename Crypto::PRF;
+
   // A transcript must be explicitly initialized so that each instance of
   // the Random oracle is unique.
-  Transcript(const uint8_t init[], size_t init_len, size_t version = 6)
+  TranscriptT(const uint8_t init[], size_t init_len, size_t version = 6)
       : sha_(), prf_(), version_(version) {
     write(init, init_len);
   }
 
   // Remove default copy and move implementations.
-  Transcript(const Transcript&) = delete;
-  Transcript& operator=(const Transcript&) = delete;
+  TranscriptT(const TranscriptT&) = delete;
+  TranscriptT& operator=(const TranscriptT&) = delete;
 
   // Explicit copy to avoid accidental passing by value.
-  Transcript clone() { return Transcript(sha_, version_); }
+  TranscriptT clone() { return TranscriptT(sha_, version_); }
 
   // Generate bytes by via the current FSPRF object.
   void bytes(uint8_t buf[/*n*/], size_t n) override {
     if (!prf_) {
-      uint8_t key[PRF::kKeySize];
+      uint8_t key[PrfType::kKeySize];
       get(key);
-      prf_ = std::make_unique<FSPRF>(key);
+      prf_ = std::make_unique<FSPRFT<Crypto>>(key);
     }
     prf_->bytes(buf, n);
   }
 
   // snapshot the hash of the transcript so far
-  void get(uint8_t key[/*PRF::kKeySize*/]) {
-    static_assert(PRF::kKeySize == kHashDigestSize,
+  void get(uint8_t key[/*PrfType::kKeySize*/]) {
+    static_assert(PrfType::kKeySize == Crypto::kDigestSize,
                   "prf key size != digest output");
     // fork the state because we will finalize it
-    Hash tmp_hash;
+    HashType tmp_hash;
     tmp_hash.CopyState(sha_);
     tmp_hash.DigestData(key);
   }
@@ -172,7 +187,7 @@ class Transcript : public RandomEngine {
   }
 
  private:
-  explicit Transcript(const Hash& sha, size_t version)
+  explicit TranscriptT(const HashType& sha, size_t version)
       : sha_(), version_(version) {
     sha_.CopyState(sha);
   }
@@ -204,10 +219,12 @@ class Transcript : public RandomEngine {
     write_untyped(buf, sizeof(buf));
   }
 
-  Hash sha_;
-  std::unique_ptr<FSPRF> prf_;
+  HashType sha_;
+  std::unique_ptr<FSPRFT<Crypto>> prf_;
   const size_t version_;  // version 4+ fixes the TAG_ARRAY typo.
 };
+
+using Transcript = TranscriptT<DefaultCrypto>;
 }  // namespace proofs
 
 #endif  // PRIVACY_PROOFS_ZK_LIB_RANDOM_TRANSCRIPT_H_

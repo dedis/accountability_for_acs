@@ -48,6 +48,8 @@ constexpr size_t kPRFInputSize = 16;
 
 class SHA256 {
  public:
+  static constexpr size_t kDigestSize = kSHA256DigestSize;
+
   SHA256() { SHA256_Init(&sha_); }
 
   // Disable copy for good measure.
@@ -55,7 +57,7 @@ class SHA256 {
   SHA256& operator=(const SHA256&) = delete;
 
   void Update(const uint8_t bytes[/*n*/], size_t n) { SHA256_Update(&sha_, bytes, n); }
-  void DigestData(uint8_t digest[/* kSHA256DigestSize */]) {
+  void DigestData(uint8_t digest[/* kDigestSize */]) {
     SHA256_Final(digest, &sha_);
   }
   void CopyState(const SHA256& src) { sha_ = src.sha_; }
@@ -73,28 +75,32 @@ class SHA256 {
   SHA256_CTX sha_;
 };
 
-// SHAKE256 with a 48-byte output, with the interface of SHA256. Not upstream.
-class SHAKE256 {
+// SHAKE256 with a configurable digest size (default kSHAKE256DigestSize),
+// with the interface of SHA256. Not upstream.
+template <size_t kDigestBytes = kSHAKE256DigestSize>
+class SHAKE256T {
  public:
-  SHAKE256() : ctx_(EVP_MD_CTX_new()) {
+  static constexpr size_t kDigestSize = kDigestBytes;
+
+  SHAKE256T() : ctx_(EVP_MD_CTX_new()) {
     check(ctx_ != nullptr, "EVP_MD_CTX_new failed");
     check(EVP_DigestInit_ex(ctx_, EVP_shake256(), nullptr) == 1,
           "EVP_DigestInit_ex failed");
   }
 
-  ~SHAKE256() { EVP_MD_CTX_free(ctx_); }
+  ~SHAKE256T() { EVP_MD_CTX_free(ctx_); }
 
-  SHAKE256(const SHAKE256&) = delete;
-  SHAKE256& operator=(const SHAKE256&) = delete;
+  SHAKE256T(const SHAKE256T&) = delete;
+  SHAKE256T& operator=(const SHAKE256T&) = delete;
 
   void Update(const uint8_t bytes[/*n*/], size_t n) {
     check(EVP_DigestUpdate(ctx_, bytes, n) == 1, "EVP_DigestUpdate failed");
   }
-  void DigestData(uint8_t digest[/* kSHAKE256DigestSize */]) {
-    check(EVP_DigestFinalXOF(ctx_, digest, kSHAKE256DigestSize) == 1,
+  void DigestData(uint8_t digest[/* kDigestSize */]) {
+    check(EVP_DigestFinalXOF(ctx_, digest, kDigestSize) == 1,
           "EVP_DigestFinalXOF failed");
   }
-  void CopyState(const SHAKE256& src) {
+  void CopyState(const SHAKE256T& src) {
     check(EVP_MD_CTX_copy_ex(ctx_, src.ctx_) == 1, "EVP_MD_CTX_copy_ex failed");
   }
 
@@ -110,6 +116,8 @@ class SHAKE256 {
  private:
   EVP_MD_CTX* ctx_;
 };
+
+using SHAKE256 = SHAKE256T<kSHAKE256DigestSize>;
 
 // A pseudo-random function interface. This implementation uses AES in ECB mode.
 // The caller must ensure that arguments are not reused.
@@ -150,12 +158,13 @@ class AesPRF {
 // A pseudo-random function: SHAKE256(key || in), squeezed to one rate block
 // (136 bytes), so that one Keccak-f call yields the whole output. Not upstream.
 // The caller must ensure that arguments are not reused.
-class ShakePRF {
+template <size_t kDigestBytes = kSHAKE256DigestSize>
+class ShakePRFT {
  public:
-  static constexpr size_t kKeySize = kSHAKE256DigestSize;
+  static constexpr size_t kKeySize = kDigestBytes;
   static constexpr size_t kOutputSize = 136;
 
-  explicit ShakePRF(const uint8_t key[/*kKeySize*/])
+  explicit ShakePRFT(const uint8_t key[/*kKeySize*/])
       : keyed_(EVP_MD_CTX_new()), ctx_(EVP_MD_CTX_new()) {
     check(keyed_ != nullptr && ctx_ != nullptr, "EVP_MD_CTX_new failed");
     check(EVP_DigestInit_ex(keyed_, EVP_shake256(), nullptr) == 1 &&
@@ -163,13 +172,13 @@ class ShakePRF {
           "SHAKE256 PRF key setup failed");
   }
 
-  ~ShakePRF() {
+  ~ShakePRFT() {
     EVP_MD_CTX_free(ctx_);
     EVP_MD_CTX_free(keyed_);
   }
 
-  ShakePRF(const ShakePRF&) = delete;
-  ShakePRF& operator=(const ShakePRF&) = delete;
+  ShakePRFT(const ShakePRFT&) = delete;
+  ShakePRFT& operator=(const ShakePRFT&) = delete;
 
   void Eval(uint8_t out[/*kOutputSize*/], uint8_t in[/*kPRFInputSize*/]) {
     check(EVP_MD_CTX_copy_ex(ctx_, keyed_) == 1 &&
@@ -183,15 +192,30 @@ class ShakePRF {
   EVP_MD_CTX* ctx_;    // one evaluation
 };
 
+using ShakePRF = ShakePRFT<kSHAKE256DigestSize>;
+
+// Hash + PRF suites for parameterizing the ZK proof system (not upstream).
+struct Sha256Crypto {
+  using Hash = SHA256;
+  using PRF = AesPRF;
+  static constexpr size_t kDigestSize = kSHA256DigestSize;
+};
+
+template <size_t kDigestBytes = kSHAKE256DigestSize>
+struct Shake256Crypto {
+  using Hash = SHAKE256T<kDigestBytes>;
+  using PRF = ShakePRFT<kDigestBytes>;
+  static constexpr size_t kDigestSize = kDigestBytes;
+};
+
 #ifdef PROOFS_SHAKE256
-using Hash = SHAKE256;
-using PRF = ShakePRF;
-constexpr size_t kHashDigestSize = kSHAKE256DigestSize;
+using DefaultCrypto = Shake256Crypto<kSHAKE256DigestSize>;
 #else
-using Hash = SHA256;
-using PRF = AesPRF;
-constexpr size_t kHashDigestSize = kSHA256DigestSize;
+using DefaultCrypto = Sha256Crypto;
 #endif
+using Hash = DefaultCrypto::Hash;
+using PRF = DefaultCrypto::PRF;
+constexpr size_t kHashDigestSize = DefaultCrypto::kDigestSize;
 
 // Generate n random bytes, following the openssl API convention.
 // This method will panic if the openssl library fails.

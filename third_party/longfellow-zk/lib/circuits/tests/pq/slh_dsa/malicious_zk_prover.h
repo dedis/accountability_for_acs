@@ -151,11 +151,11 @@ class MaliciousZkProver : public MaliciousProverLayers<Field> {
         log(ERROR, "eval_circuit failed");
         return false;
       }
-      for (size_t i = 0; i < V->n1_; ++i) {
+      for (size_t i = 0; i < V->n0_ * V->n1_; ++i) {
         if (V->v_[i] != f_.zero() && !super::skip_asserts) {
           log(ERROR, "V->v_[i] != F.zero()");
           return false;
-        };
+        }
       }
 
       TranscriptSumcheck<Field> tsts(tst, f_);

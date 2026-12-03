@@ -17,12 +17,15 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <type_traits>
 #include <vector>
 
 #include "arrays/dense.h"
 #include "arrays/eq.h"
 #include "arrays/eqs.h"
+#include "arrays/packed_layer.h"
 #include "ligero/ligero_param.h"
+#include "random/random.h"
 #include "random/transcript.h"
 #include "sumcheck/circuit.h"
 #include "sumcheck/quad.h"
@@ -73,8 +76,10 @@ class ZkCommon {
   // Hash of every term and right-hand side of E, written to the transcript
   // in place of Ligero's hash of the constraint matrix. The bytes are
   // hashed 4 KB at a time.
-  static LigeroHash extra_hash(const ExtraConstraints& e, const Field& F) {
-    Hash h;
+  template <class Crypto = DefaultCrypto>
+  static LigeroHashT<Crypto> extra_hash(const ExtraConstraints& e,
+                                        const Field& F) {
+    typename Crypto::Hash h;
     h.Update8(e.a.size());
     h.Update8(e.b.size());
     uint8_t buf[4096];
@@ -98,7 +103,7 @@ class ZkCommon {
     }
     for (const auto& x : e.b) F.to_bytes_field(put(Field::kBytes), x);
     h.Update(buf, len);
-    LigeroHash r;
+    LigeroHashT<Crypto> r;
     h.DigestData(r.bytes);
     return r;
   }
@@ -137,17 +142,17 @@ class ZkCommon {
   // (not upstream): coefficient (eq0[i] + alpha eq1[i]) * EQ[Q, c] for
   // private input i of copy c. FIRST: witness index of the first private
   // input of CIRCUIT in a larger commitment (zk/zk_multi.h).
-  template <class Pub>
+  template <class Pub, class Crypto = DefaultCrypto>
   static size_t verifier_constraints(
       const Circuit<Field>& circuit, const Pub& pub,
       const Proof<Field>& proof, const ProofAux<Field>* aux,
       std::vector<Llc>& a, std::vector<typename Field::Elt>& b,
-      LigeroProductRow<Field>& row, Transcript& tsv, size_t pi,
+      LigeroProductRow<Field>& row, TranscriptT<Crypto>& tsv, size_t pi,
       const Field& F, size_t first = 0) {
     const size_t ninp = circuit.ninputs, npub = circuit.npub_in;
 
     Challenge<Field> ch(circuit.nl);
-    TranscriptSumcheck<Field> tss(tsv, F);
+    TranscriptSumcheck<Field, Crypto> tss(tsv, F);
 
     tss.begin_circuit(ch.q, ch.g);
     Claims cla = Claims{
@@ -243,11 +248,12 @@ class ZkCommon {
   // The transcript operations of verifier_constraints(), without building the
   // constraints (not upstream): leaves TSV in the state that
   // verifier_constraints() leaves it in.
+  template <class Crypto = DefaultCrypto>
   static void replay_sumcheck(const Circuit<Field>& circuit,
-                              const Proof<Field>& proof, Transcript& tsv,
-                              const Field& F) {
+                              const Proof<Field>& proof,
+                              TranscriptT<Crypto>& tsv, const Field& F) {
     Challenge<Field> ch(circuit.nl);
-    TranscriptSumcheck<Field> tss(tsv, F);
+    TranscriptSumcheck<Field, Crypto> tss(tsv, F);
     tss.begin_circuit(ch.q, ch.g);
     for (size_t ly = 0; ly < circuit.nl; ++ly) {
       const auto& plr = proof.l[ly];
@@ -290,11 +296,51 @@ class ZkCommon {
     }
   }
 
+  // Fill proof with random pad values for circuit C and append committed
+  // pad elements to OUT.
+  static void fill_pad(const Circuit<Field>& c, Proof<Field>& pad,
+                       std::vector<Elt>& out, RandomEngine& rng,
+                       const Field& F) {
+    for (size_t i = 0; i < c.nl; ++i) {
+      for (size_t j = 0; j < c.logc; ++j) {
+        for (size_t k = 0; k < 4; ++k) {
+          if (k != 1) {  // P(1) optimization
+            Elt r = rng.elt(F);
+            pad.l[i].cp[j].t_[k] = r;
+            out.push_back(r);
+          } else {
+            pad.l[i].cp[j].t_[k] = F.zero();
+          }
+        }
+      }
+      for (size_t j = 0; j < c.l[i].logw; ++j) {
+        for (size_t h = 0; h < 2; ++h) {
+          for (size_t k = 0; k < 3; ++k) {
+            if (k != 1) {  // P(1) optimization
+              Elt r = rng.elt(F);
+              pad.l[i].hp[h][j].t_[k] = r;
+              out.push_back(r);
+            } else {
+              pad.l[i].hp[h][j].t_[k] = F.zero();
+            }
+          }
+        }
+      }
+      for (size_t k = 0; k < 2; ++k) {
+        Elt r = rng.elt(F);
+        pad.l[i].wc[k] = r;
+        out.push_back(r);
+      }
+      // Commit to product of pads for product proof.
+      out.push_back(F.mulf(pad.l[i].wc[0], pad.l[i].wc[1]));
+    }
+  }
+
   // append public parameters to the FS transcript
   // PUB: the public inputs in the layout of Dense, read with at() (Dense,
   // or PackedLayer for all the inputs; not upstream).
-  template <class Pub>
-  static void initialize_sumcheck_fiat_shamir(Transcript& ts,
+  template <class Pub, class Crypto = DefaultCrypto>
+  static void initialize_sumcheck_fiat_shamir(TranscriptT<Crypto>& ts,
                                               const Circuit<Field>& circuit,
                                               const Pub& pub,
                                               const Field& F) {
@@ -307,8 +353,18 @@ class ZkCommon {
     // upstream's (every element), with 8 (1 + Field::kBytes) times fewer
     // bytes for bits.
     const size_t nc = circuit.nc;
-    std::vector<uint8_t> bits((nc + 7) / 8);
+    const size_t nbytes = (nc + 7) / 8;
+    std::vector<uint8_t> bits(nbytes);
     for (size_t w = 0; w < circuit.npub_in; ++w) {
+      if constexpr (std::is_same_v<Pub, PackedLayer<Field>>) {
+        if (const uint64_t* bw = pub.bits(w)) {
+          for (size_t i = 0; i < nbytes; ++i) {
+            bits[i] = static_cast<uint8_t>((bw[i / 8] >> (8 * (i % 8))) & 0xff);
+          }
+          ts.write(bits.data(), bits.size());
+          continue;
+        }
+      }
       std::fill(bits.begin(), bits.end(), 0);
       bool is_bits = true;
       for (size_t c = 0; c < nc; ++c) {
@@ -430,8 +486,8 @@ class ZkCommon {
     Expression(size_t nvar, const Field& F)
         : known_(F.zero()), symbolic_(nvar, F.zero()), f_(F) {}
 
-    Elt known() { return known_; }
-    std::vector<Elt> symbolic() { return symbolic_; }
+    Elt known() const { return known_; }
+    std::vector<Elt>& symbolic() { return symbolic_; }
 
     void scale(const Elt& k) {
       f_.mul(known_, k);
@@ -559,7 +615,7 @@ class ZkCommon {
       Elt rhs = f_.subf(f_.mulf(eqq, f_.mulf(wc[0], wc[1])), expr_.known());
 
       // symbolic part
-      std::vector<Elt> lhs = expr_.symbolic();
+      std::vector<Elt>& lhs = expr_.symbolic();
       f_.sub(lhs[pl_.ovp_claim_pad(0)], f_.mulf(eqq, wc[1]));
       f_.sub(lhs[pl_.ovp_claim_pad(1)], f_.mulf(eqq, wc[0]));
       f_.sub(lhs[pl_.ovp_claim_pad(2)], eqq);
@@ -611,10 +667,33 @@ class ZkCommon {
     for (index_t i = 0; i < num_inputs; ++i) {
       Elt b_i = F.addf(eq0.at(i), F.mulf(alpha, eq1.at(i)));
       if (i < pub_inputs) {
-        for (corner_t c = 0; c < nc; ++c) {
-          const Elt b_ic = F.mulf(b_i, eqc.at(c));
-          F.add(pub_binding, F.mulf(b_ic, pub.at(nc * i + c)));
+        Elt wi = F.zero();
+        if constexpr (std::is_same_v<Pub, PackedLayer<Field>>) {
+          if (const uint64_t* bw = pub.bits(i)) {
+            const size_t nwords = pub.words();
+            for (size_t k = 0; k < nwords; ++k) {
+              uint64_t word = bw[k];
+              const size_t base = 64 * k;
+              const size_t rem = nc - base;
+              if (rem < 64) word &= (uint64_t(1) << rem) - 1;
+              while (word != 0) {
+                const size_t bit = static_cast<size_t>(__builtin_ctzll(word));
+                F.add(wi, eqc.at(base + bit));
+                word &= word - 1;
+              }
+            }
+          } else {
+            const auto wire = pub.full(i);
+            for (corner_t c = 0; c < nc; ++c) {
+              F.add(wi, F.mulf(eqc.at(c), wire[c]));
+            }
+          }
+        } else {
+          for (corner_t c = 0; c < nc; ++c) {
+            F.add(wi, F.mulf(eqc.at(c), pub.at(nc * i + c)));
+          }
         }
+        F.add(pub_binding, F.mulf(b_i, wi));
       } else {
         row.u[i - pub_inputs] = b_i;
       }

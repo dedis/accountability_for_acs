@@ -29,34 +29,46 @@
 
 namespace proofs {
 
-struct MerkleNonce {
-  static constexpr size_t kLength = kHashDigestSize;
+template <class Crypto = DefaultCrypto>
+struct MerkleNonceT {
+  static constexpr size_t kLength = Crypto::kDigestSize;
   uint8_t bytes[kLength];
 };
 
-struct MerkleProof {
-  explicit MerkleProof(size_t nreq) : nonce(nreq), path() {}
+using MerkleNonce = MerkleNonceT<DefaultCrypto>;
 
-  std::vector<MerkleNonce> nonce;  // [nreq]
-  std::vector<Digest> path;        // variable size, but < nreq * mt_pathlen
+template <class Crypto = DefaultCrypto>
+struct MerkleProofT {
+  explicit MerkleProofT(size_t nreq) : nonce(nreq), path() {}
+
+  std::vector<MerkleNonceT<Crypto>> nonce;  // [nreq]
+  std::vector<DigestT<Crypto>> path;        // variable size, but < nreq * mt_pathlen
 };
+
+using MerkleProof = MerkleProofT<DefaultCrypto>;
 
 inline size_t merkle_commitment_len(size_t n) { return merkle_tree_len(n); }
 
 // prover-side
-class MerkleCommitment {
+template <class Crypto = DefaultCrypto>
+class MerkleCommitmentT {
  public:
-  explicit MerkleCommitment(size_t n) : n_(n), mt_(n), nonce_(n) {}
+  using HashType = typename Crypto::Hash;
+  using DigestType = DigestT<Crypto>;
+  using NonceType = MerkleNonceT<Crypto>;
+  using ProofType = MerkleProofT<Crypto>;
 
-  Digest commit(const std::function<void(size_t, Hash &)> &updhash,
-                RandomEngine &rng) {
+  explicit MerkleCommitmentT(size_t n) : n_(n), mt_(n), nonce_(n) {}
+
+  DigestType commit(const std::function<void(size_t, HashType &)> &updhash,
+                    RandomEngine &rng) {
+    draw_nonces(rng);
     for (size_t i = 0; i < n_; ++i) {
-      Hash sha;
-      rng.bytes(nonce_[i].bytes, MerkleNonce::kLength);
-      sha.Update(nonce_[i].bytes, MerkleNonce::kLength);
+      HashType sha;
+      sha.Update(nonce_[i].bytes, NonceType::kLength);
       updhash(i, sha);
 
-      Digest dig;
+      DigestType dig;
       sha.DigestData(dig.data);
       mt_.set_leaf(i, dig);
     }
@@ -67,20 +79,22 @@ class MerkleCommitment {
   // For a caller that hashes the leaves itself (not upstream): draw the
   // nonces as commit() does, hash leaf i as H(nonce[i] || ...), then
   // commit_leaves().
-  const std::vector<MerkleNonce> &draw_nonces(RandomEngine &rng) {
-    for (size_t i = 0; i < n_; ++i) {
-      rng.bytes(nonce_[i].bytes, MerkleNonce::kLength);
+  const std::vector<NonceType> &draw_nonces(RandomEngine &rng) {
+    static_assert(sizeof(NonceType) == NonceType::kLength,
+                  "MerkleNonceT must have no padding");
+    if (n_ > 0) {
+      rng.bytes(nonce_[0].bytes, n_ * NonceType::kLength);
     }
     return nonce_;
   }
 
-  Digest commit_leaves(const std::vector<Digest> &leaves) {
+  DigestType commit_leaves(const std::vector<DigestType> &leaves) {
     check(leaves.size() == n_, "one leaf per column");
     for (size_t i = 0; i < n_; ++i) mt_.set_leaf(i, leaves[i]);
     return mt_.build_tree();
   }
 
-  void open(MerkleProof &proof, const size_t pos[/*np*/], size_t np) {
+  void open(ProofType &proof, const size_t pos[/*np*/], size_t np) {
     // fill in the nonces of the opening
     for (size_t i = 0; i < np; ++i) {
       proof.nonce[i] = nonce_[pos[i]];
@@ -91,30 +105,40 @@ class MerkleCommitment {
 
  private:
   size_t n_;
-  MerkleTree mt_;
-  std::vector<MerkleNonce> nonce_;
+  MerkleTreeT<Crypto> mt_;
+  std::vector<NonceType> nonce_;
 };
 
+using MerkleCommitment = MerkleCommitmentT<DefaultCrypto>;
+
 // Declare a class for symmetry, but this class is never instantiated
-class MerkleCommitmentVerifier {
+template <class Crypto = DefaultCrypto>
+class MerkleCommitmentVerifierT {
  public:
-  static bool verify(size_t n, const Digest &root, const MerkleProof &proof,
+  using HashType = typename Crypto::Hash;
+  using DigestType = DigestT<Crypto>;
+  using NonceType = MerkleNonceT<Crypto>;
+  using ProofType = MerkleProofT<Crypto>;
+
+  static bool verify(size_t n, const DigestType &root, const ProofType &proof,
                      const size_t pos[/*nreq*/], size_t nreq,
-                     const std::function<void(size_t, Hash &)> &updhash) {
+                     const std::function<void(size_t, HashType &)> &updhash) {
     // Assemble the expected leaf values
-    std::vector<Digest> leaves(nreq);
+    std::vector<DigestType> leaves(nreq);
     for (size_t r = 0; r < nreq; ++r) {
-      Hash sha;
-      sha.Update(proof.nonce[r].bytes, MerkleNonce::kLength);
+      HashType sha;
+      sha.Update(proof.nonce[r].bytes, NonceType::kLength);
       updhash(r, sha);
       sha.DigestData(leaves[r].data);
     }
 
-    MerkleTreeVerifier mtv(n, root);
+    MerkleTreeVerifierT<Crypto> mtv(n, root);
     return mtv.verify_compressed_proof(proof.path.data(), proof.path.size(),
-                                       &leaves[0], pos, nreq);
+                                       leaves.data(), pos, nreq);
   }
 };
+
+using MerkleCommitmentVerifier = MerkleCommitmentVerifierT<DefaultCrypto>;
 
 }  // namespace proofs
 

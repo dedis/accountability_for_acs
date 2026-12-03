@@ -40,23 +40,26 @@ namespace proofs {
 //      depending on the included leaves.
 
 // A digest of a Merkle tree.
-struct Digest {
-  static constexpr size_t kLength = kHashDigestSize;
+template <class Crypto = DefaultCrypto>
+struct DigestT {
+  static constexpr size_t kLength = Crypto::kDigestSize;
   uint8_t data[kLength];
 
-  bool operator==(const Digest& y) const {
+  bool operator==(const DigestT& y) const {
     return memcmp(data, y.data, kLength) == 0;
   }
 
-  static Digest hash2(const Digest& L, const Digest& R) {
-    Hash sha;
+  static DigestT hash2(const DigestT& L, const DigestT& R) {
+    typename Crypto::Hash sha;
     sha.Update(L.data, kLength);
     sha.Update(R.data, kLength);
-    Digest output;
+    DigestT output;
     sha.DigestData(output.data);
     return output;
   }
 };
+
+using Digest = DigestT<DefaultCrypto>;
 
 // Return the length of the proof for N leaves.
 // Mimic the code in generate_proof() without actually
@@ -97,18 +100,21 @@ inline std::vector<bool> compressed_merkle_proof_tree(size_t n,
   return tree;
 }
 
-class MerkleTree {
+template <class Crypto = DefaultCrypto>
+class MerkleTreeT {
  public:
-  explicit MerkleTree(size_t n) : n_(n), layers_(2 * n) {}
+  using DigestType = DigestT<Crypto>;
 
-  void set_leaf(size_t pos, const Digest& leaf) {
+  explicit MerkleTreeT(size_t n) : n_(n), layers_(2 * n) {}
+
+  void set_leaf(size_t pos, const DigestType& leaf) {
     check(pos < n_, "Invalid position for leaf in Merkle tree");
     layers_[pos + n_] = leaf;
   }
 
-  Digest build_tree() {
+  DigestType build_tree() {
     for (size_t i = n_; i-- > 1;) {
-      layers_[i] = Digest::hash2(layers_[2 * i], layers_[2 * i + 1]);
+      layers_[i] = DigestType::hash2(layers_[2 * i], layers_[2 * i + 1]);
     }
     return layers_[1];
   }
@@ -119,7 +125,7 @@ class MerkleTree {
   // from the root to any leaf in POS.  Then, for each inner node in
   // TREE, we include in the proof the child that is not in TREE, if
   // any.  Note, this method requires pos to contain no duplicates.
-  size_t generate_compressed_proof(std::vector<Digest>& proof,
+  size_t generate_compressed_proof(std::vector<DigestType>& proof,
                                    const size_t pos[/*np*/], size_t np) {
     std::vector<bool> tree = compressed_merkle_proof_tree(n_, pos, np);
 
@@ -147,22 +153,27 @@ class MerkleTree {
   // layers_[n/2, n) stores nodes at layer 1.
   // layers_[n/4, n/2) stores nodes at layer 2, etc.
   // The root is at layers_[1] where layers_[0] is not used.
-  std::vector<Digest> layers_;
+  std::vector<DigestType> layers_;
 };
 
-class MerkleTreeVerifier {
+using MerkleTree = MerkleTreeT<DefaultCrypto>;
+
+template <class Crypto = DefaultCrypto>
+class MerkleTreeVerifierT {
  public:
-  explicit MerkleTreeVerifier(size_t n, const Digest& root)
+  using DigestType = DigestT<Crypto>;
+
+  explicit MerkleTreeVerifierT(size_t n, const DigestType& root)
       : n_(n), root_(root) {}
 
   // Verify a compressed Merkle proof.
   // As mentioned above, this method assumes that pos contains no duplicates.
-  bool verify_compressed_proof(const Digest* proof, size_t proof_len,
-                               const Digest leaves[/*np*/],
+  bool verify_compressed_proof(const DigestType* proof, size_t proof_len,
+                               const DigestType leaves[/*np*/],
                                const size_t pos[/*np*/], size_t np) const {
     // Reconstructed layers_, where only the DEFINED subset is
     // defined.
-    std::vector<Digest> layers(2 * n_, Digest{});
+    std::vector<DigestType> layers(2 * n_, DigestType{});
     std::vector<bool> defined(2 * n_, false);
 
     /*scope for TREE */ {
@@ -203,7 +214,7 @@ class MerkleTreeVerifier {
     // Recompute as many inner nodes as we can
     for (size_t i = n_; i-- > 1;) {
       if (defined[2 * i] && defined[2 * i + 1]) {
-        layers[i] = Digest::hash2(layers[2 * i], layers[2 * i + 1]);
+        layers[i] = DigestType::hash2(layers[2 * i], layers[2 * i + 1]);
         defined[i] = true;
       }
     }
@@ -213,8 +224,10 @@ class MerkleTreeVerifier {
 
  private:
   size_t n_;
-  Digest root_;
+  DigestType root_;
 };
+
+using MerkleTreeVerifier = MerkleTreeVerifierT<DefaultCrypto>;
 
 }  // namespace proofs
 
