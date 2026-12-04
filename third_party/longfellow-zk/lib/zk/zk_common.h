@@ -53,13 +53,15 @@ class ZkCommon {
 
  public:
   // Extra linear constraints A w = b on the committed private witness,
-  // supplied by the statement (not upstream). Every coefficient is +1 or -1
-  // (LigeroUnitTerm, 12 bytes). Row indices start at 0; ZkProver and
+  // supplied by the statement (not upstream). Unit terms (+1 / -1) live in A
+  // (LigeroUnitTerm, 12 bytes) and general weighted terms live in LIN
+  // (LigeroLinearConstraint); both index rows [0, b.size()). ZkProver and
   // ZkVerifier append the rows after the sumcheck constraints and bind every
   // term and right-hand side into the Fiat-Shamir transcript (extra_hash).
   struct ExtraConstraints {
     std::vector<LigeroUnitTerm> a;
     std::vector<Elt> b;
+    std::vector<Llc> lin;
   };
 
   // True if every row of E is below b.size() and every column is a private
@@ -68,6 +70,9 @@ class ZkCommon {
                           const Circuit<Field>& circuit) {
     const size_t nw = num_witness(circuit);
     for (const auto& t : e.a) {
+      if (t.c >= e.b.size() || t.w >= nw) return false;
+    }
+    for (const auto& t : e.lin) {
       if (t.c >= e.b.size() || t.w >= nw) return false;
     }
     return true;
@@ -102,6 +107,14 @@ class ZkCommon {
       *put(1) = t.neg;
     }
     for (const auto& x : e.b) F.to_bytes_field(put(Field::kBytes), x);
+    if (!e.lin.empty()) {
+      put8(e.lin.size());
+      for (const auto& t : e.lin) {
+        put8(t.c);
+        put8(t.w);
+        F.to_bytes_field(put(Field::kBytes), t.k);
+      }
+    }
     h.Update(buf, len);
     LigeroHashT<Crypto> r;
     h.DigestData(r.bytes);

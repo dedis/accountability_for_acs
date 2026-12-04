@@ -120,6 +120,9 @@ class ZkMultiLayout {
     for (const auto& t : e.a) {
       if (t.c >= e.b.size() || t.w >= nw_) return false;
     }
+    for (const auto& t : e.lin) {
+      if (t.c >= e.b.size() || t.w >= nw_) return false;
+    }
     return true;
   }
 
@@ -243,12 +246,16 @@ class ZkMultiProver : public ProverLayers<Field> {
     }
     // The extra terms are passed as they are, with their rows after the
     // sumcheck rows.
-    const LigeroTermSpan<Field> span{a.data(), a.size(), 0};
+    const LigeroTermSpan<Field> spans[2] = {
+        {a.data(), a.size(), 0},
+        {extra.lin.data(), extra.lin.size(), ci},
+    };
+    const size_t nspans = extra.lin.empty() ? 1 : 2;
     const LigeroUnitSpan<Field> units{extra.a.data(), extra.a.size(), ci,
                                       nullptr};
     ci += extra.b.size();
 
-    lp->prove(zkp.com_proof, tsp, ci, &span, 1, units,
+    lp->prove(zkp.com_proof, tsp, ci, spans, nspans, units,
               Common::template extra_hash<Crypto>(extra, f_), lqc_.data(), rsf_,
               f_, rows.data(), rows.size());
     return true;
@@ -346,7 +353,11 @@ class ZkMultiVerifier {
       rows[p].c += cn;
       cn += n;
     }
-    const LigeroTermSpan<Field> span{A.data(), A.size(), 0};
+    const LigeroTermSpan<Field> spans[2] = {
+        {A.data(), A.size(), 0},
+        {extra.lin.data(), extra.lin.size(), cn},
+    };
+    const size_t nspans = extra.lin.empty() ? 1 : 2;
     const LigeroUnitSpan<Field> units{extra.a.data(), extra.a.size(), cn,
                                       extra.b.data()};
     cn += extra.b.size();
@@ -355,8 +366,8 @@ class ZkMultiVerifier {
 
     const char* why = "";
     const bool ok = LigeroVerifier<Field, RSFactory, Crypto>::verify(
-        &why, param_, zk.com, zk.com_proof, tv, cn, &span, 1, units, hash_of_A,
-        b.data(), lqc_.data(), rsf_, f_, rows.data(), rows.size());
+        &why, param_, zk.com, zk.com_proof, tv, cn, spans, nspans, units,
+        hash_of_A, b.data(), lqc_.data(), rsf_, f_, rows.data(), rows.size());
     log(INFO, "verify done: %s", why);
     return ok;
   }

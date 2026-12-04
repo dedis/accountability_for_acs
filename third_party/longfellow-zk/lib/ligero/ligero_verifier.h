@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "algebra/base_coordinates.h"
 #include "algebra/blas.h"
 #include "ligero/ligero_param.h"
 #include "ligero/ligero_transcript.h"
@@ -246,6 +247,15 @@ class LigeroVerifier {
         updhash);
   }
 
+  template <class Fld, bool = HasBaseAcc<Fld>::value>
+  struct BaseAccType {
+    using type = char;
+  };
+  template <class Fld>
+  struct BaseAccType<Fld, true> {
+    using type = typename Fld::BaseAcc;
+  };
+
   static bool low_degree_check(const LigeroParam<Field>& p,
                                const LigeroProof<Field, Crypto>& proof,
                                const size_t idx[/*nreq*/],
@@ -258,9 +268,26 @@ class LigeroVerifier {
     Blas<Field>::copy(p.nreq, &yc[0], 1, &proof.req_at(p.ildt, 0), 1);
 
     // all remaining rows with coefficient u_ldt[]
+    std::vector<typename BaseAccType<Field>::type> yacc;
+    if constexpr (HasBaseAcc<Field>::value) {
+      yacc.assign(p.nreq, F.base_acc());
+    }
     for (size_t i = 0; i < p.nwqrow; ++i) {
+      if constexpr (HasBaseAcc<Field>::value) {
+        if (p.subfield_row(i + p.iw)) {
+          const Elt& u = u_ldt[i];
+          const Elt* req = &proof.req_at(i + p.iw, 0);
+          for (size_t j = 0; j < p.nreq; ++j) {
+            F.mac_base(yacc[j], u, req[j].e[0]);
+          }
+          continue;
+        }
+      }
       Blas<Field>::axpy(p.nreq, &yc[0], 1, u_ldt[i], &proof.req_at(i + p.iw, 0),
                         1, F);
+    }
+    if constexpr (HasBaseAcc<Field>::value) {
+      for (size_t j = 0; j < p.nreq; ++j) F.add(yc[j], F.reduce_base(yacc[j]));
     }
 
     std::vector<Elt> yp(p.nreq);
@@ -295,6 +322,10 @@ class LigeroVerifier {
       std::vector<size_t> pos(p.nreq);
       for (size_t j = 0; j < p.nreq; ++j) pos[j] = p.dblock + idx[j];
 
+      std::vector<typename BaseAccType<Field>::type> yacc;
+      if constexpr (HasBaseAcc<Field>::value) {
+        yacc.assign(p.nreq, F.base_acc());
+      }
       for (size_t i = 0; i < p.nwqrow; ++i) {
         LigeroCommon<Field>::layout_row(&Aext[0], p, i, rows, F);
         if constexpr (InterpolatesAt<Interpolator, Field>::value) {
@@ -305,8 +336,20 @@ class LigeroVerifier {
         }
 
         // Accumulate z += A[j] \otimes W[j].
+        if constexpr (HasBaseAcc<Field>::value) {
+          if (p.subfield_row(i + p.iw)) {
+            const Elt* req = &proof.req_at(i + p.iw, 0);
+            for (size_t j = 0; j < p.nreq; ++j) {
+              F.mac_base(yacc[j], Areq[j], req[j].e[0]);
+            }
+            continue;
+          }
+        }
         Blas<Field>::vaxpy(p.nreq, &yc[0], 1, &Areq[0], 1,
                            &proof.req_at(i + p.iw, 0), 1, F);
+      }
+      if constexpr (HasBaseAcc<Field>::value) {
+        for (size_t j = 0; j < p.nreq; ++j) F.add(yc[j], F.reduce_base(yacc[j]));
       }
     }
 

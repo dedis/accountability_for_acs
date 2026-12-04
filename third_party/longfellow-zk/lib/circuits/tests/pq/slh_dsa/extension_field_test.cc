@@ -10,6 +10,7 @@
 #include "algebra/reed_solomon_componentwise.h"
 #include "gf2k/gf2_128.h"
 #include "gf2k/gf2_128_ext.h"
+#include "gf2k/lch14_gf16.h"
 #include "gf2k/lch14_reed_solomon.h"
 #include "ligero/ligero_verifier.h"
 #include "random/transcript.h"
@@ -143,18 +144,82 @@ void CheckReedSolomon(size_t n, size_t m) {
   cw.make(n, m)->interpolate(&got[0]);
   direct.make(n, m)->interpolate(&want[0]);
   EXPECT_EQ(got, want);
+
+  // Also verify pruned interpolate_at on unsorted positions across all cosets.
+  auto cw_rs = cw.make(n, m);
+  std::vector<size_t> pos;
+  for (size_t k = m; k-- > n; ) {
+    if ((k * 7 + 3) % 5 == 0) pos.push_back(k);
+  }
+  std::vector<Elt> got_at(pos.size());
+  cw_rs->interpolate_at(got.data(), pos.size(), pos.data(), got_at.data(), F);
+  for (size_t t = 0; t < pos.size(); ++t) {
+    EXPECT_EQ(got_at[t], want[pos[t]]) << "pos=" << pos[t];
+  }
 }
 
-// The LCH14 code has no interpolate_at: the Ligero verifier encodes in
-// full.
-static_assert(!InterpolatesAt<
+// Both LCH14ReedSolomon and ComponentwiseReedSolomon support pruned interpolate_at.
+static_assert(InterpolatesAt<LCH14ReedSolomon<GF2_128<>>, GF2_128<>>::value);
+static_assert(InterpolatesAt<
               ComponentwiseReedSolomon<GF2_128Ext<2>,
                                        LCH14ReedSolomonFactory<GF2_128<>>>,
               GF2_128Ext<2>>::value);
+static_assert(InterpolatesAt<
+              ComponentwiseReedSolomon<GF2_128Ext<3>,
+                                       LCH14ReedSolomonFactory<GF2_128<>>>,
+              GF2_128Ext<3>>::value);
 
 TEST(GF2_128Ext, ComponentwiseReedSolomon) {
   CheckReedSolomon<2>(37, 200);
   CheckReedSolomon<3>(64, 300);
+  CheckReedSolomon<3>(129, 700);
+}
+
+TEST(GF2_128Ext, LCH14GF16MatchesBaseField) {
+  const GF2_128<> F;
+  const uint16_t poly = static_cast<uint16_t>(F.subfield_poly());
+  LCH14GF16 mul_check(16, 64, poly);
+  Transcript rng((uint8_t*)"gf16", 4);
+  for (size_t i = 0; i < 512; ++i) {
+    uint8_t b[4];
+    rng.bytes(b, 4);
+    const uint16_t a = static_cast<uint16_t>(b[0] | (uint16_t(b[1]) << 8));
+    const uint16_t c = static_cast<uint16_t>(b[2] | (uint16_t(b[3]) << 8));
+    EXPECT_EQ(F.of_scalar(mul_check.mul(a, c)),
+              F.mulf(F.of_scalar(a), F.of_scalar(c)));
+  }
+
+  const std::pair<size_t, size_t> cases[] = {
+      {37, 200}, {64, 300}, {129, 600}, {1728, 8192}};
+  for (auto [n, m] : cases) {
+    LCH14GF16 rs16(n, m, poly);
+    LCH14ReedSolomon<GF2_128<>> rs128(n, m, F);
+    std::vector<uint16_t> got(m, 0);
+    std::vector<GF2_128<>::Elt> want(m);
+    std::vector<uint8_t> raw(2 * n);
+    rng.bytes(raw.data(), raw.size());
+    for (size_t i = 0; i < n; ++i) {
+      got[i] = static_cast<uint16_t>(raw[2 * i] | (uint16_t(raw[2 * i + 1]) << 8));
+      want[i] = F.of_scalar(got[i]);
+    }
+    rs16.interpolate(got.data());
+    rs128.interpolate(want.data());
+    for (size_t i = 0; i < m; ++i) {
+      ASSERT_EQ(F.of_scalar(got[i]), want[i]) << "n=" << n << " m=" << m << " i=" << i;
+    }
+
+    // Verify pruned interpolate_at on both LCH14GF16 and LCH14ReedSolomon.
+    std::vector<size_t> pos;
+    for (size_t k = n; k < m; k += 19) pos.push_back(k);
+    std::vector<uint16_t> out16(pos.size());
+    std::vector<GF2_128<>::Elt> out128(pos.size());
+    rs16.interpolate_at(got.data(), pos.size(), pos.data(), out16.data());
+    rs128.interpolate_at(want.data(), pos.size(), pos.data(), out128.data(), F);
+    for (size_t t = 0; t < pos.size(); ++t) {
+      ASSERT_EQ(out16[t], got[pos[t]]);
+      ASSERT_EQ(out128[t], want[pos[t]]);
+    }
+  }
 }
 
 }  // namespace

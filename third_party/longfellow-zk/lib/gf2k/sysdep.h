@@ -47,31 +47,67 @@ static inline gf2_128_elt_t gf2_128_add(gf2_128_elt_t x, gf2_128_elt_t y) {
   return _mm_xor_si128(x, y);
 }
 
+static inline bool gf2_128_eq(gf2_128_elt_t x, gf2_128_elt_t y) {
+  __m128i eq = _mm_cmpeq_epi8(x, y);
+  return _mm_movemask_epi8(eq) == 0xffff;
+}
+
 // return t0 + x^64 * t1
 static inline gf2_128_elt_t gf2_128_reduce(gf2_128_elt_t t0, gf2_128_elt_t t1) {
   const gf2_128_elt_t poly = {0x87};
-  t0 = _mm_xor_si128(t0, _mm_slli_si128(t1, 64 /*bits*/ / 8 /*bits/byte*/));
+  t0 = _mm_xor_si128(t0, _mm_slli_si128(t1, 8));
   t0 = _mm_xor_si128(t0, _mm_clmulepi64_si128(t1, poly, 0x01));
   return t0;
 }
-static inline gf2_128_elt_t gf2_128_mul(gf2_128_elt_t x, gf2_128_elt_t y) {
-  gf2_128_elt_t t1a = _mm_clmulepi64_si128(x, y, 0x01);
-  gf2_128_elt_t t1b = _mm_clmulepi64_si128(x, y, 0x10);
-  gf2_128_elt_t t1 = gf2_128_add(t1a, t1b);
-  gf2_128_elt_t t2 = _mm_clmulepi64_si128(x, y, 0x11);
-  t1 = gf2_128_reduce(t1, t2);
-  gf2_128_elt_t t0 = _mm_clmulepi64_si128(x, y, 0x00);
-  t0 = gf2_128_reduce(t0, t1);
-  return t0;
+
+// 256-bit unreduced product (lo + x^128 * hi) via 3-way Karatsuba.
+static inline void gf2_128_mul_wide(gf2_128_elt_t x, gf2_128_elt_t y,
+                                    gf2_128_elt_t &lo, gf2_128_elt_t &hi) {
+  const gf2_128_elt_t p0 = _mm_clmulepi64_si128(x, y, 0x00);
+  const gf2_128_elt_t p2 = _mm_clmulepi64_si128(x, y, 0x11);
+  const gf2_128_elt_t x01 = _mm_xor_si128(x, _mm_srli_si128(x, 8));
+  const gf2_128_elt_t y01 = _mm_xor_si128(y, _mm_srli_si128(y, 8));
+  const gf2_128_elt_t p1 = _mm_xor_si128(_mm_clmulepi64_si128(x01, y01, 0x00),
+                                         _mm_xor_si128(p0, p2));
+  lo = _mm_xor_si128(p0, _mm_slli_si128(p1, 8));
+  hi = _mm_xor_si128(p2, _mm_srli_si128(p1, 8));
 }
 
-// The product T[0] + x^64 T[1] + x^128 T[2], unreduced (not upstream).
-static inline void gf2_128_mul_wide(gf2_128_elt_t x, gf2_128_elt_t y,
-                                    gf2_128_elt_t t[3]) {
-  t[0] = _mm_clmulepi64_si128(x, y, 0x00);
-  t[1] = gf2_128_add(_mm_clmulepi64_si128(x, y, 0x01),
-                     _mm_clmulepi64_si128(x, y, 0x10));
-  t[2] = _mm_clmulepi64_si128(x, y, 0x11);
+// Reduces any 256-bit polynomial lo + x^128 * hi mod (x^128 + x^7 + x^2 + x + 1).
+static inline gf2_128_elt_t gf2_128_reduce_wide(gf2_128_elt_t lo,
+                                                gf2_128_elt_t hi) {
+  const gf2_128_elt_t poly = _mm_set1_epi64x(0x87);
+  const gf2_128_elt_t r1 = _mm_clmulepi64_si128(hi, poly, 0x11);
+  lo = _mm_xor_si128(lo, _mm_slli_si128(r1, 8));
+  const gf2_128_elt_t h0 = _mm_xor_si128(hi, _mm_srli_si128(r1, 8));
+  return _mm_xor_si128(lo, _mm_clmulepi64_si128(h0, poly, 0x00));
+}
+
+static inline gf2_128_elt_t gf2_128_mul(gf2_128_elt_t x, gf2_128_elt_t y) {
+  gf2_128_elt_t lo, hi;
+  gf2_128_mul_wide(x, y, lo, hi);
+  return gf2_128_reduce_wide(lo, hi);
+}
+
+// Shifts 255-bit (lo, hi) left by 1 bit in SIMD (for GF2_128Ext<3> alpha = x).
+static inline void gf2_128_shift_wide_1(gf2_128_elt_t lo, gf2_128_elt_t hi,
+                                        gf2_128_elt_t &olo,
+                                        gf2_128_elt_t &ohi) {
+  const gf2_128_elt_t lo_c = _mm_srli_epi64(lo, 63);
+  const gf2_128_elt_t hi_c = _mm_srli_epi64(hi, 63);
+  olo = _mm_xor_si128(_mm_slli_epi64(lo, 1), _mm_slli_si128(lo_c, 8));
+  ohi = _mm_xor_si128(_mm_slli_epi64(hi, 1),
+                      _mm_xor_si128(_mm_srli_si128(lo_c, 8),
+                                    _mm_slli_si128(hi_c, 8)));
+}
+
+// Shifts 128-bit x left by 121 bits into 256-bit (lo, hi) (for GF2_128Ext<2>).
+static inline void gf2_128_shift_121(gf2_128_elt_t x, gf2_128_elt_t &olo,
+                                     gf2_128_elt_t &ohi) {
+  const gf2_128_elt_t shl57 = _mm_slli_epi64(x, 57);
+  const gf2_128_elt_t shr7 = _mm_srli_epi64(x, 7);
+  olo = _mm_slli_si128(shl57, 8);
+  ohi = _mm_xor_si128(shr7, _mm_srli_si128(shl57, 8));
 }
 }  // namespace proofs
 #elif defined(__aarch64__)
@@ -118,25 +154,67 @@ static inline gf2_128_elt_t gf2_128_reduce(gf2_128_elt_t t0, gf2_128_elt_t t1) {
 static inline gf2_128_elt_t gf2_128_add(gf2_128_elt_t x, gf2_128_elt_t y) {
   return vaddq_p64(x, y);
 }
-static inline gf2_128_elt_t gf2_128_mul(gf2_128_elt_t x, gf2_128_elt_t y) {
-  gf2_128_elt_t swx = vextq_p64(x, x, 1);
-  gf2_128_elt_t t1a = vmull_high(swx, y);
-  gf2_128_elt_t t1b = vmull_low(swx, y);
-  gf2_128_elt_t t1 = vaddq_p64(t1a, t1b);
-  gf2_128_elt_t t2 = vmull_high(x, y);
-  t1 = gf2_128_reduce(t1, t2);
-  gf2_128_elt_t t0 = vmull_low(x, y);
-  t0 = gf2_128_reduce(t0, t1);
-  return t0;
+
+static inline bool gf2_128_eq(gf2_128_elt_t x, gf2_128_elt_t y) {
+  const uint32x4_t diff =
+      vreinterpretq_u32_p64(vaddq_p64(x, y));
+  return vmaxvq_u32(diff) == 0;
 }
 
-// The product T[0] + x^64 T[1] + x^128 T[2], unreduced (not upstream).
+// 256-bit unreduced product (lo + x^128 * hi) via 3-way Karatsuba.
 static inline void gf2_128_mul_wide(gf2_128_elt_t x, gf2_128_elt_t y,
-                                    gf2_128_elt_t t[3]) {
-  gf2_128_elt_t swx = vextq_p64(x, x, 1);
-  t[0] = vmull_low(x, y);
-  t[1] = vaddq_p64(vmull_high(swx, y), vmull_low(swx, y));
-  t[2] = vmull_high(x, y);
+                                    gf2_128_elt_t& lo, gf2_128_elt_t& hi) {
+  const gf2_128_elt_t zero = {0x0, 0x0};
+  const gf2_128_elt_t p0 = vmull_low(x, y);
+  const gf2_128_elt_t p2 = vmull_high(x, y);
+  const gf2_128_elt_t x01 = vaddq_p64(x, vextq_p64(x, zero, 1));
+  const gf2_128_elt_t y01 = vaddq_p64(y, vextq_p64(y, zero, 1));
+  const gf2_128_elt_t p1 = vaddq_p64(vmull_low(x01, y01), vaddq_p64(p0, p2));
+  lo = vaddq_p64(p0, vextq_p64(zero, p1, 1));
+  hi = vaddq_p64(p2, vextq_p64(p1, zero, 1));
+}
+
+// Reduces any 256-bit polynomial lo + x^128 * hi mod (x^128 + x^7 + x^2 + x + 1).
+static inline gf2_128_elt_t gf2_128_reduce_wide(gf2_128_elt_t lo,
+                                                gf2_128_elt_t hi) {
+  const gf2_128_elt_t poly = {0x87, 0x87};
+  const gf2_128_elt_t zero = {0x0, 0x0};
+  const gf2_128_elt_t r1 = vmull_high(hi, poly);
+  lo = vaddq_p64(lo, vextq_p64(zero, r1, 1));
+  const gf2_128_elt_t h0 = vaddq_p64(hi, vextq_p64(r1, zero, 1));
+  return vaddq_p64(lo, vmull_low(h0, poly));
+}
+
+static inline gf2_128_elt_t gf2_128_mul(gf2_128_elt_t x, gf2_128_elt_t y) {
+  gf2_128_elt_t lo, hi;
+  gf2_128_mul_wide(x, y, lo, hi);
+  return gf2_128_reduce_wide(lo, hi);
+}
+
+// Shifts 255-bit (lo, hi) left by 1 bit in SIMD (for GF2_128Ext<3> alpha = x).
+static inline void gf2_128_shift_wide_1(gf2_128_elt_t lo, gf2_128_elt_t hi,
+                                        gf2_128_elt_t& olo,
+                                        gf2_128_elt_t& ohi) {
+  const uint64x2_t zero = vdupq_n_u64(0);
+  const uint64x2_t l = vreinterpretq_u64_p64(lo);
+  const uint64x2_t h = vreinterpretq_u64_p64(hi);
+  const uint64x2_t lc = vshrq_n_u64(l, 63);
+  const uint64x2_t hc = vshrq_n_u64(h, 63);
+  olo = vreinterpretq_p64_u64(
+      veorq_u64(vshlq_n_u64(l, 1), vextq_u64(zero, lc, 1)));
+  ohi = vreinterpretq_p64_u64(
+      veorq_u64(vshlq_n_u64(h, 1), vextq_u64(lc, hc, 1)));
+}
+
+// Shifts 128-bit x left by 121 bits into 256-bit (lo, hi) (for GF2_128Ext<2>).
+static inline void gf2_128_shift_121(gf2_128_elt_t x, gf2_128_elt_t& olo,
+                                     gf2_128_elt_t& ohi) {
+  const uint64x2_t zero = vdupq_n_u64(0);
+  const uint64x2_t u = vreinterpretq_u64_p64(x);
+  const uint64x2_t shl57 = vshlq_n_u64(u, 57);
+  const uint64x2_t shr7 = vshrq_n_u64(u, 7);
+  olo = vreinterpretq_p64_u64(vextq_u64(zero, shl57, 1));
+  ohi = vreinterpretq_p64_u64(veorq_u64(shr7, vextq_u64(shl57, zero, 1)));
 }
 }  // namespace proofs
 
@@ -263,13 +341,45 @@ static inline gf2_128_elt_t gf2_128_mul(gf2_128_elt_t x, gf2_128_elt_t y) {
   return t0;
 }
 
-// The product T[0] + x^64 T[1] + x^128 T[2], unreduced (not upstream).
+static inline bool gf2_128_eq(gf2_128_elt_t x, gf2_128_elt_t y) {
+  auto a = uint64x2_of_gf2_128(x);
+  auto b = uint64x2_of_gf2_128(y);
+  return ((a[0] ^ b[0]) | (a[1] ^ b[1])) == 0;
+}
+
+// 256-bit unreduced product (lo + x^128 * hi).
 static inline void gf2_128_mul_wide(gf2_128_elt_t x, gf2_128_elt_t y,
-                                    gf2_128_elt_t t[3]) {
+                                    gf2_128_elt_t& lo, gf2_128_elt_t& hi) {
+  const gf2_128_elt_t zero = {0x0, 0x0};
   gf2_128_elt_t swx = vextq_p64_1_emul(x, x);
-  t[0] = vmull_low(x, y);
-  t[1] = vaddq_p64(vmull_high(swx, y), vmull_low(swx, y));
-  t[2] = vmull_high(x, y);
+  const gf2_128_elt_t p0 = vmull_low(x, y);
+  const gf2_128_elt_t p1 = vaddq_p64(vmull_high(swx, y), vmull_low(swx, y));
+  const gf2_128_elt_t p2 = vmull_high(x, y);
+  lo = vaddq_p64(p0, vextq_p64_1_emul(zero, p1));
+  hi = vaddq_p64(p2, vextq_p64_1_emul(p1, zero));
+}
+
+static inline gf2_128_elt_t gf2_128_reduce_wide(gf2_128_elt_t lo,
+                                                gf2_128_elt_t hi) {
+  const gf2_128_elt_t zero = {0x0, 0x0};
+  return gf2_128_reduce(lo, gf2_128_reduce(zero, hi));
+}
+
+static inline void gf2_128_shift_wide_1(gf2_128_elt_t lo, gf2_128_elt_t hi,
+                                        gf2_128_elt_t& olo,
+                                        gf2_128_elt_t& ohi) {
+  auto l = uint64x2_of_gf2_128(lo);
+  auto h = uint64x2_of_gf2_128(hi);
+  olo = gf2_128_of_uint64x2({l[0] << 1, (l[1] << 1) | (l[0] >> 63)});
+  ohi = gf2_128_of_uint64x2(
+      {(h[0] << 1) | (l[1] >> 63), (h[1] << 1) | (h[0] >> 63)});
+}
+
+static inline void gf2_128_shift_121(gf2_128_elt_t x, gf2_128_elt_t& olo,
+                                     gf2_128_elt_t& ohi) {
+  auto a = uint64x2_of_gf2_128(x);
+  olo = gf2_128_of_uint64x2({0, a[0] << 57});
+  ohi = gf2_128_of_uint64x2({(a[0] >> 7) ^ (a[1] << 57), a[1] >> 7});
 }
 
 }  // namespace proofs
@@ -352,24 +462,41 @@ static inline gf2_128_elt_t gf2_128_mul(gf2_128_elt_t x, gf2_128_elt_t y) {
   return t0;
 }
 
-// The product T[0] + x^64 T[1] + x^128 T[2], unreduced (not upstream).
+static inline bool gf2_128_eq(gf2_128_elt_t x, gf2_128_elt_t y) {
+  return ((x.l[0] ^ y.l[0]) | (x.l[1] ^ y.l[1])) == 0;
+}
+
+// 256-bit unreduced product (lo + x^128 * hi) via 3-way Karatsuba.
 static inline void gf2_128_mul_wide(gf2_128_elt_t x, gf2_128_elt_t y,
-                                    gf2_128_elt_t t[3]) {
-  t[0] = clmul64(x.l[0], y.l[0]);
-  t[2] = clmul64(x.l[1], y.l[1]);
-  t[1] = clmul64(x.l[0] ^ x.l[1], y.l[0] ^ y.l[1]);
-  t[1] = gf2_128_add(t[1], gf2_128_add(t[0], t[2]));
+                                    gf2_128_elt_t& lo, gf2_128_elt_t& hi) {
+  const gf2_128_elt_t p0 = clmul64(x.l[0], y.l[0]);
+  const gf2_128_elt_t p2 = clmul64(x.l[1], y.l[1]);
+  gf2_128_elt_t p1 = clmul64(x.l[0] ^ x.l[1], y.l[0] ^ y.l[1]);
+  p1 = gf2_128_add(p1, gf2_128_add(p0, p2));
+  lo = gf2_128_elt_t{p0.l[0], p0.l[1] ^ p1.l[0]};
+  hi = gf2_128_elt_t{p2.l[0] ^ p1.l[1], p2.l[1]};
+}
+
+static inline gf2_128_elt_t gf2_128_reduce_wide(gf2_128_elt_t lo,
+                                                gf2_128_elt_t hi) {
+  return gf2_128_reduce(lo, gf2_128_reduce(gf2_128_elt_t{0, 0}, hi));
+}
+
+static inline void gf2_128_shift_wide_1(gf2_128_elt_t lo, gf2_128_elt_t hi,
+                                        gf2_128_elt_t& olo,
+                                        gf2_128_elt_t& ohi) {
+  olo = gf2_128_elt_t{lo.l[0] << 1, (lo.l[1] << 1) | (lo.l[0] >> 63)};
+  ohi = gf2_128_elt_t{(hi.l[0] << 1) | (lo.l[1] >> 63),
+                      (hi.l[1] << 1) | (hi.l[0] >> 63)};
+}
+
+static inline void gf2_128_shift_121(gf2_128_elt_t x, gf2_128_elt_t& olo,
+                                     gf2_128_elt_t& ohi) {
+  olo = gf2_128_elt_t{0, x.l[0] << 57};
+  ohi = gf2_128_elt_t{(x.l[0] >> 7) ^ (x.l[1] << 57), x.l[1] >> 7};
 }
 }  // namespace proofs
 
 #endif
-
-namespace proofs {
-// T[0] + x^64 T[1] + x^128 T[2] (gf2_128_mul_wide) reduced as gf2_128_mul
-// does (not upstream).
-static inline gf2_128_elt_t gf2_128_reduce_wide(const gf2_128_elt_t t[3]) {
-  return gf2_128_reduce(t[0], gf2_128_reduce(t[1], t[2]));
-}
-}  // namespace proofs
 
 #endif  // PRIVACY_PROOFS_ZK_LIB_GF2K_SYSDEP_H_

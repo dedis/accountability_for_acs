@@ -116,17 +116,22 @@ class ZkVerifier {
         circ_, pub, zk.proof, /*aux=*/nullptr, A, b, row, tv, n_witness_, f_);
     LigeroUnitSpan<Field> units;
     units.row_offset = cn;
+    LigeroTermSpan<Field> spans[2] = {{A.data(), A.size(), 0}, {nullptr, 0, 0}};
+    size_t nspans = 1;
     if (extra != nullptr) {
       units = {extra->a.data(), extra->a.size(), cn, extra->b.data()};
+      if (!extra->lin.empty()) {
+        spans[1] = {extra->lin.data(), extra->lin.size(), cn};
+        nspans = 2;
+      }
       cn += extra->b.size();
     }
     check(cn == nrows, "constraint rows");
 
     const char* why = "";
-    const LigeroTermSpan<Field> span{A.data(), A.size(), 0};
     bool ok = LigeroVerifier<Field, RSFactory, Crypto>::verify(
-        &why, param_, zk.com, zk.com_proof, tv, cn, &span, 1, units, hash_of_A,
-        b.data(), &lqc_[0], rsf_, f_, &row, 1);
+        &why, param_, zk.com, zk.com_proof, tv, cn, spans, nspans, units,
+        hash_of_A, b.data(), &lqc_[0], rsf_, f_, &row, 1);
 
     log(INFO, "verify done: %s", why);
     return ok;

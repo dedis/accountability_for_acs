@@ -33,71 +33,191 @@ class LCH14ReedSolomon {
   static_assert(Field::kCharacteristicTwo);
 
  public:
+  static constexpr bool kIsLCH14 = true;
+
   // We interpolate N points, assumed to be the evaluations at
   // F.of_scalar(i), 0 <= i < N, of a polynomial of degree <N, to M
   // points 0 <= i < M.  (Thus, the M points include the N points
   // we started with.)
-  //
-  // In principle we don't need to know N and M at construction time,
-  // but we require N and M for compatibility of the interface with
-  // the ReedSolomon class over prime fields.
   LCH14ReedSolomon(size_t n, size_t m, const Field& F)
-      : f_(F), n_(n), m_(m), fft_(F) {}
+      : f_(F), n_(n), m_(m), fft_(F) {
+    l_ = 0;
+    fftn_ = 1;
+    while (fftn_ < n_) {
+      fftn_ <<= 1;
+      ++l_;
+    }
+    ncosets_ = m_ == 0 ? 0 : (m_ + fftn_ - 1) / fftn_;
+    plan_stride_ = fftn_ - 1;
+    if (ncosets_ > 1 && plan_stride_ > 0) {
+      coset_tw_.resize((ncosets_ - 1) * plan_stride_);
+      for (size_t coset = 1; coset < ncosets_; ++coset) {
+        Elt* plan = &coset_tw_[(coset - 1) * plan_stride_];
+        for (size_t i = 0; i < l_; ++i) {
+          const size_t off = (size_t(1) << (l_ - 1 - i)) - 1;
+          fft_.twiddles(i, l_, coset << l_, plan + off);
+        }
+      }
+    }
+    c_.resize(fftn_);
+    work_.resize(fftn_);
+    tw_.resize(fft_.ntwiddles(l_));
+  }
 
   // Y[i] is expected to be defined for 0 <= i < N, and this
-  // routine fills it for 0 <= i < M
+  // routine fills it for 0 <= i < M. Not thread safe: reuses scratch buffers.
   void interpolate(Elt y[/*m*/]) const {
-    // determine the FFT size
-    size_t l = 0;
-    size_t fftn = 1;
-    while (fftn < n_) {
-      fftn <<= 1;
-      ++l;
-    }
+    if (m_ <= n_) return;
+    const Elt zero = f_.zero();
 
-    // "coefficients" in the LCH14 novel polynomial basis
-    std::vector<Elt> C(fftn);
+    for (size_t i = 0; i < n_; ++i) c_[i] = y[i];
+    for (size_t i = n_; i < fftn_; ++i) c_[i] = zero;
+    fft_.BidirectionalFFT_with_tw(l_, /*k=*/n_, c_.data(), tw_.data());
 
-    // compute the "coefficients" under the assumption
-    // that we know n_ evaluations and that the higher-order
-    // (fftn - n_) "coefficients" are zero.
-    for (size_t i = 0; i < n_; ++i) {
-      C[i] = y[i];
-    }
-    for (size_t i = n_; i < fftn; ++i) {
-      C[i] = f_.zero();
-    }
-    fft_.BidirectionalFFT(l, /*k=*/n_, &C[0]);
+    for (size_t i = n_; i < std::min(m_, fftn_); ++i) y[i] = c_[i];
+    if (m_ <= fftn_) return;
+    for (size_t i = n_; i < fftn_; ++i) c_[i] = zero;
 
-    // fill in the missing evaluations in the first coset, since we
-    // already have the missing evaluations in C[[n_, (1<<l))]
-    for (size_t i = n_; i < std::min(m_, fftn); ++i) {
-      y[i] = C[i];
-    }
-
-    // revert C to pure coefficients for later use
-    for (size_t i = n_; i < fftn; ++i) {
-      C[i] = f_.zero();
-    }
-
-    // all remaining cosets:
-    for (size_t coset = 1; (coset << l) < m_; ++coset) {
-      size_t b = (coset << l);
-      if (b + fftn <= m_) {
-        // if the coset fits completely within Y[],
-        // copy the coefficients into Y and transform in place
-        for (size_t i = 0; i < fftn; ++i) {
-          y[i + b] = C[i];
-        }
-        fft_.FFT(l, b, &y[b]);
+    for (size_t coset = 1; coset < ncosets_; ++coset) {
+      const size_t b = coset << l_;
+      const Elt* plan =
+          plan_stride_ > 0 ? &coset_tw_[(coset - 1) * plan_stride_] : nullptr;
+      if (b + fftn_ <= m_) {
+        for (size_t i = 0; i < n_; ++i) y[i + b] = c_[i];
+        for (size_t i = n_; i < fftn_; ++i) y[i + b] = zero;
+        fft_.FFT_plan(l_, plan, n_, &y[b]);
       } else {
-        // Partial fit.  Transform C and copy the output.
-        fft_.FFT(l, b, &C[0]);
-        for (size_t i = 0; i + b < m_; ++i) {
-          y[i + b] = C[i];
-        }
-        // Now we have destroyed C, but this is ok because
-        // this is the last iteration
+        for (size_t i = 0; i < n_; ++i) work_[i] = c_[i];
+        for (size_t i = n_; i < fftn_; ++i) work_[i] = zero;
+        fft_.FFT_plan(l_, plan, n_, work_.data());
+        for (size_t i = 0; i + b < m_; ++i) y[i + b] = work_[i];
+      }
+    }
+  }
+
+  // Evaluates the interpolation of y[0..n_-1] at positions pos[0..npos-1] only,
+  // using a pruned LCH14 FFT per active coset.
+  void interpolate_at(const Elt y[/*n*/], size_t npos, const size_t pos[],
+                      Elt out[/*npos*/], const Field&) const {
+    if (npos == 0) return;
+    const Elt zero = f_.zero();
+    for (size_t i = 0; i < n_; ++i) c_[i] = y[i];
+    for (size_t i = n_; i < fftn_; ++i) c_[i] = zero;
+    fft_.BidirectionalFFT_with_tw(l_, /*k=*/n_, c_.data(), tw_.data());
+
+    bool need_other = false;
+    for (size_t t = 0; t < npos; ++t) {
+      const size_t k = pos[t];
+      check(k < m_, "interpolate_at: position out of range");
+      if (k < n_) {
+        out[t] = y[k];
+      } else if (k < fftn_) {
+        out[t] = c_[k];
+      } else {
+        need_other = true;
+      }
+    }
+    if (!need_other) return;
+    for (size_t i = n_; i < fftn_; ++i) c_[i] = zero;
+
+    const size_t mask = fftn_ - 1;
+    offs_.clear();
+    for (size_t coset = 1; coset < ncosets_; ++coset) {
+      offs_.clear();
+      for (size_t t = 0; t < npos; ++t) {
+        if ((pos[t] >> l_) == coset) offs_.push_back(pos[t] & mask);
+      }
+      if (offs_.empty()) continue;
+      std::sort(offs_.begin(), offs_.end());
+      offs_.erase(std::unique(offs_.begin(), offs_.end()), offs_.end());
+
+      for (size_t i = 0; i < n_; ++i) work_[i] = c_[i];
+      for (size_t i = n_; i < fftn_; ++i) work_[i] = zero;
+      const Elt* plan =
+          plan_stride_ > 0 ? &coset_tw_[(coset - 1) * plan_stride_] : nullptr;
+      fft_.FFT_pruned(l_, plan, n_, work_.data(), offs_);
+      for (size_t t = 0; t < npos; ++t) {
+        if ((pos[t] >> l_) == coset) out[t] = work_[pos[t] & mask];
+      }
+    }
+  }
+
+  size_t fftn() const { return fftn_; }
+
+  // Lockstep D-coordinate interpolation for extension fields (ExtElt::e[0..D-1]),
+  // using caller-supplied scratch buffers c_buf[fftn_] and work_buf[fftn_].
+  template <class ExtElt, size_t D>
+  void interpolate_ext(ExtElt y[/*m*/], ExtElt c_buf[],
+                       ExtElt work_buf[]) const {
+    if (m_ <= n_) return;
+    const ExtElt zero{};
+    for (size_t i = 0; i < n_; ++i) c_buf[i] = y[i];
+    for (size_t i = n_; i < fftn_; ++i) c_buf[i] = zero;
+    fft_.template BidirectionalFFT_ext<ExtElt, D>(l_, n_, c_buf, tw_.data());
+
+    for (size_t i = n_; i < std::min(m_, fftn_); ++i) y[i] = c_buf[i];
+    if (m_ <= fftn_) return;
+    for (size_t i = n_; i < fftn_; ++i) c_buf[i] = zero;
+
+    for (size_t coset = 1; coset < ncosets_; ++coset) {
+      const size_t b = coset << l_;
+      const Elt* plan =
+          plan_stride_ > 0 ? &coset_tw_[(coset - 1) * plan_stride_] : nullptr;
+      if (b + fftn_ <= m_) {
+        for (size_t i = 0; i < n_; ++i) y[i + b] = c_buf[i];
+        for (size_t i = n_; i < fftn_; ++i) y[i + b] = zero;
+        fft_.template FFT_plan_ext<ExtElt, D>(l_, plan, n_, &y[b]);
+      } else {
+        for (size_t i = 0; i < n_; ++i) work_buf[i] = c_buf[i];
+        for (size_t i = n_; i < fftn_; ++i) work_buf[i] = zero;
+        fft_.template FFT_plan_ext<ExtElt, D>(l_, plan, n_, work_buf);
+        for (size_t i = 0; i + b < m_; ++i) y[i + b] = work_buf[i];
+      }
+    }
+  }
+
+  template <class ExtElt, size_t D>
+  void interpolate_ext_at(const ExtElt y[/*n*/], size_t npos,
+                          const size_t pos[], ExtElt out[/*npos*/],
+                          ExtElt c_buf[], ExtElt work_buf[]) const {
+    if (npos == 0) return;
+    const ExtElt zero{};
+    for (size_t i = 0; i < n_; ++i) c_buf[i] = y[i];
+    for (size_t i = n_; i < fftn_; ++i) c_buf[i] = zero;
+    fft_.template BidirectionalFFT_ext<ExtElt, D>(l_, n_, c_buf, tw_.data());
+
+    bool need_other = false;
+    for (size_t t = 0; t < npos; ++t) {
+      const size_t k = pos[t];
+      check(k < m_, "interpolate_at: position out of range");
+      if (k < n_) {
+        out[t] = y[k];
+      } else if (k < fftn_) {
+        out[t] = c_buf[k];
+      } else {
+        need_other = true;
+      }
+    }
+    if (!need_other) return;
+    for (size_t i = n_; i < fftn_; ++i) c_buf[i] = zero;
+
+    const size_t mask = fftn_ - 1;
+    for (size_t coset = 1; coset < ncosets_; ++coset) {
+      offs_.clear();
+      for (size_t t = 0; t < npos; ++t) {
+        if ((pos[t] >> l_) == coset) offs_.push_back(pos[t] & mask);
+      }
+      if (offs_.empty()) continue;
+      std::sort(offs_.begin(), offs_.end());
+      offs_.erase(std::unique(offs_.begin(), offs_.end()), offs_.end());
+
+      for (size_t i = 0; i < n_; ++i) work_buf[i] = c_buf[i];
+      for (size_t i = n_; i < fftn_; ++i) work_buf[i] = zero;
+      const Elt* plan =
+          plan_stride_ > 0 ? &coset_tw_[(coset - 1) * plan_stride_] : nullptr;
+      fft_.template FFT_pruned_ext<ExtElt, D>(l_, plan, n_, work_buf, offs_);
+      for (size_t t = 0; t < npos; ++t) {
+        if ((pos[t] >> l_) == coset) out[t] = work_buf[pos[t] & mask];
       }
     }
   }
@@ -106,7 +226,16 @@ class LCH14ReedSolomon {
   const Field& f_;
   size_t n_;
   size_t m_;
+  size_t l_ = 0;
+  size_t fftn_ = 1;
+  size_t ncosets_ = 0;
+  size_t plan_stride_ = 0;
   LCH14<Field> fft_;
+  std::vector<Elt> coset_tw_;
+  mutable std::vector<Elt> c_;
+  mutable std::vector<Elt> work_;
+  mutable std::vector<Elt> tw_;
+  mutable std::vector<size_t> offs_;
 };
 
 template <class Field>

@@ -60,15 +60,12 @@ class GF2_128Ext {
     bool operator!=(const CElt& y) const { return !operator==(y); }
   };
 
+  static constexpr size_t kAlphaExp = (D == 2 ? 121 : 1);
+
   GF2_128Ext() {
-    for (size_t k = 1;; ++k) {
-      check(k < BaseField::kBits, "no modulus found");
-      std::array<uint64_t, 2> xk = {0, 0};
-      xk[k / 64] = uint64_t(1) << (k % 64);
-      alpha_ = f_.of_scalar_field(xk);
-      kalpha_ = k;
-      if (D == 2 ? trace(alpha_) == f_.one() : !is_cube(alpha_)) break;
-    }
+    std::array<uint64_t, 2> xk = {0, 0};
+    xk[kAlphaExp / 64] = uint64_t(1) << (kAlphaExp % 64);
+    alpha_ = f_.of_scalar_field(xk);
   }
 
   GF2_128Ext(const GF2_128Ext&) = delete;
@@ -76,6 +73,11 @@ class GF2_128Ext {
 
   const BaseField& base_field() const { return f_; }
   Scalar alpha() const { return alpha_; }
+  uint64_t subfield_poly() const { return f_.subfield_poly(); }
+  uint64_t to_scalar_subfield(const Elt& x) const {
+    for (size_t i = 1; i < D; ++i) check(x.e[i] == f_.zero(), "in subfield");
+    return f_.to_scalar_subfield(x.e[0]);
+  }
 
   // Field operations.
   Elt addf(const Elt& x, const Elt& y) const {
@@ -107,6 +109,35 @@ class GF2_128Ext {
     }
     return combine(a.m);
   }
+  // Base-field scalar multiplication: only D base products (no Karatsuba or
+  // extension reduction).
+  Elt mulf(const Elt& x, const Scalar& s) const {
+    Elt r;
+    for (size_t i = 0; i < D; ++i) r.e[i] = f_.mulf(x.e[i], s);
+    return r;
+  }
+
+  // Accumulator for sums of products with base-field scalars: only D wide
+  // lanes (64 B for D=2, 96 B for D=3), reduced once at the end.
+  struct BaseAcc {
+    typename BaseField::Wide e[D];
+  };
+  BaseAcc base_acc() const {
+    BaseAcc a;
+    for (size_t i = 0; i < D; ++i) a.e[i] = BaseField::zero_wide();
+    return a;
+  }
+  void mac_base(BaseAcc& a, const Elt& x, const Scalar& s) const {
+    for (size_t i = 0; i < D; ++i) {
+      a.e[i] = BaseField::add_wide(a.e[i], BaseField::mul_wide(x.e[i], s));
+    }
+  }
+  Elt reduce_base(const BaseAcc& a) const {
+    Elt r;
+    for (size_t i = 0; i < D; ++i) r.e[i] = BaseField::reduce_wide(a.e[i]);
+    return r;
+  }
+
   // Sums of products before their reduction (not upstream): the Karatsuba
   // products of mulf() are summed unreduced (XOR), and reduce() combines
   // and reduces the sums once. The same element as the sum of mulf().
@@ -131,6 +162,18 @@ class GF2_128Ext {
       add(3, f_.addf(x.e[0], x.e[1]), f_.addf(y.e[0], y.e[1]));
       add(4, f_.addf(x.e[0], x.e[2]), f_.addf(y.e[0], y.e[2]));
       add(5, f_.addf(x.e[1], x.e[2]), f_.addf(y.e[1], y.e[2]));
+    }
+  }
+  void mac(Acc& a, const Elt& x, const Scalar& s) const {
+    auto add = [&](size_t k, const Scalar& u) {
+      a.m[k] = BaseField::add_wide(a.m[k], BaseField::mul_wide(u, s));
+    };
+    add(0, x.e[0]);
+    if constexpr (D == 2) {
+      add(2, f_.addf(x.e[0], x.e[1]));
+    } else {
+      add(3, f_.addf(x.e[0], x.e[1]));
+      add(4, f_.addf(x.e[0], x.e[2]));
     }
   }
   Elt reduce(const Acc& a) const { return combine(a.m); }
@@ -241,25 +284,18 @@ class GF2_128Ext {
     using W = typename BaseField::Wide;
     auto sum = [](const W& a, const W& b) { return BaseField::add_wide(a, b); };
     auto red = [](const W& a) { return BaseField::reduce_wide(a); };
-    // alpha * A, A reduced.
-    auto alpha = [&](const Scalar& a) {
-      return BaseField::shift_wide(a, kalpha_);
-    };
     Elt r;
     if constexpr (D == 2) {
-      // m = x0 y0, x1 y1, (x0 + x1)(y0 + y1); y^2 = y + alpha.
-      r.e[0] = red(sum(m[0], alpha(red(m[1]))));
+      // m = x0 y0, x1 y1, (x0 + x1)(y0 + y1); y^2 = y + x^121.
+      r.e[0] = red(sum(m[0], BaseField::shift_121(red(m[1]))));
       r.e[1] = red(sum(m[2], m[0]));
     } else {
-      // m = x0 y0, x1 y1, x2 y2, (x0 + x1)(y0 + y1), (x0 + x2)(y0 + y2),
-      // (x1 + x2)(y1 + y2); y^3 = alpha:
-      //   c1 = (x0 + x1)(y0 + y1) - m0 - m1
-      //   c2 = (x0 + x2)(y0 + y2) - m0 - m2 + m1
-      //   c3 = (x1 + x2)(y1 + y2) - m1 - m2
-      const Scalar c3 = red(sum(m[5], sum(m[1], m[2])));
-      const Scalar c4 = red(m[2]);
-      r.e[0] = red(sum(m[0], alpha(c3)));
-      r.e[1] = red(sum(sum(m[3], sum(m[0], m[1])), alpha(c4)));
+      // y^3 = x: unreduced Karatsuba products have degree <= 254, so
+      // multiplying by x fits in 256-bit Wide (degree <= 255) and needs only
+      // 3 reduce_wide() calls instead of 5.
+      const W c3 = sum(m[5], sum(m[1], m[2]));
+      r.e[0] = red(sum(m[0], BaseField::shift_wide_1(c3)));
+      r.e[1] = red(sum(sum(m[3], sum(m[0], m[1])), BaseField::shift_wide_1(m[2])));
       r.e[2] = red(sum(m[4], sum(m[0], sum(m[2], m[1]))));
     }
     return r;
@@ -319,7 +355,6 @@ class GF2_128Ext {
 
   const BaseField f_;
   Scalar alpha_;
-  size_t kalpha_;  // alpha = x^kalpha_
 };
 
 }  // namespace proofs

@@ -63,17 +63,28 @@ struct MacOf<Field, std::void_t<typename Field::Acc>> {
 };
 
 // V X, by K base multiplications when V lies in the base field of an
-// extension of odd characteristic (a circuit constant of the ML-DSA
-// circuits over Fq^12). The same element as F.mulf(V, X).
+// extension field (Fp24Ext or GF2_128Ext). The same element as F.mulf(V, X).
 template <class Field>
 typename Field::Elt mul_coefficient(const typename Field::Elt& v,
                                     const typename Field::Elt& x,
                                     const Field& F) {
-  if constexpr (BaseCoordinates<Field>::kOn && !Field::kCharacteristicTwo) {
-    if (F.in_subfield(v)) return F.mulf(x, v.e[0]);
+  if constexpr (BaseCoordinates<Field>::kOn) {
+    if constexpr (!Field::kCharacteristicTwo) {
+      if (F.in_subfield(v)) return F.mulf(x, v.e[0]);
+    } else {
+      const auto z = F.base_field().zero();
+      bool in_base = true;
+      for (size_t i = 1; i < Field::kDegree; ++i) in_base &= (v.e[i] == z);
+      if (in_base) return F.mulf(x, v.e[0]);
+    }
   }
   return F.mulf(v, x);
 }
+
+template <class Field, class = void>
+struct HasBaseAcc : std::false_type {};
+template <class Field>
+struct HasBaseAcc<Field, std::void_t<typename Field::BaseAcc>> : std::true_type {};
 
 }  // namespace proofs
 

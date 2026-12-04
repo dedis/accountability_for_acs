@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "util/keccak.h"
 #include "util/panic.h"
 #include "openssl/sha.h"
 #include "openssl/evp.h"
@@ -76,32 +77,71 @@ class SHA256 {
 };
 
 // SHAKE256 with a configurable digest size (default kSHAKE256DigestSize),
-// with the interface of SHA256. Not upstream.
+// using direct flat-state Keccak-f[1600] (zero heap allocations) with 2-way
+// SIMD batching support. Not upstream.
 template <size_t kDigestBytes = kSHAKE256DigestSize>
 class SHAKE256T {
  public:
   static constexpr size_t kDigestSize = kDigestBytes;
+  static constexpr size_t kRate = 136;
+  static constexpr bool kHasBatch2 = true;
 
-  SHAKE256T() : ctx_(EVP_MD_CTX_new()) {
-    check(ctx_ != nullptr, "EVP_MD_CTX_new failed");
-    check(EVP_DigestInit_ex(ctx_, EVP_shake256(), nullptr) == 1,
-          "EVP_DigestInit_ex failed");
-  }
-
-  ~SHAKE256T() { EVP_MD_CTX_free(ctx_); }
+  SHAKE256T() = default;
 
   SHAKE256T(const SHAKE256T&) = delete;
   SHAKE256T& operator=(const SHAKE256T&) = delete;
 
   void Update(const uint8_t bytes[/*n*/], size_t n) {
-    check(EVP_DigestUpdate(ctx_, bytes, n) == 1, "EVP_DigestUpdate failed");
+    uint8_t* dst = reinterpret_cast<uint8_t*>(st_);
+    if (pos_ != 0) {
+      const size_t take = (n < kRate - pos_) ? n : (kRate - pos_);
+      for (size_t i = 0; i < take; ++i) dst[pos_ + i] ^= bytes[i];
+      pos_ += take;
+      bytes += take;
+      n -= take;
+      if (pos_ == kRate) {
+        keccak_detail::keccak_f1600(st_);
+        pos_ = 0;
+      }
+    }
+    while (n >= kRate) {
+      for (size_t i = 0; i < 17; ++i) {
+        uint64_t lane;
+        std::memcpy(&lane, bytes + 8 * i, 8);
+        st_[i] ^= lane;
+      }
+      keccak_detail::keccak_f1600(st_);
+      bytes += kRate;
+      n -= kRate;
+    }
+    for (size_t i = 0; i < n; ++i) dst[pos_ + i] ^= bytes[i];
+    pos_ += n;
   }
+
   void DigestData(uint8_t digest[/* kDigestSize */]) {
-    check(EVP_DigestFinalXOF(ctx_, digest, kDigestSize) == 1,
-          "EVP_DigestFinalXOF failed");
+    uint8_t* dst = reinterpret_cast<uint8_t*>(st_);
+    dst[pos_] ^= 0x1fu;
+    dst[kRate - 1] ^= 0x80u;
+    keccak_detail::keccak_f1600(st_);
+    if constexpr (kDigestSize <= kRate) {
+      std::memcpy(digest, st_, kDigestSize);
+    } else {
+      size_t rem = kDigestSize;
+      uint8_t* out = digest;
+      while (rem > kRate) {
+        std::memcpy(out, st_, kRate);
+        out += kRate;
+        rem -= kRate;
+        keccak_detail::keccak_f1600(st_);
+      }
+      std::memcpy(out, st_, rem);
+    }
+    pos_ = 0;
   }
+
   void CopyState(const SHAKE256T& src) {
-    check(EVP_MD_CTX_copy_ex(ctx_, src.ctx_) == 1, "EVP_MD_CTX_copy_ex failed");
+    std::memcpy(st_, src.st_, sizeof(st_));
+    pos_ = src.pos_;
   }
 
   void Update8(uint64_t x) {
@@ -113,8 +153,91 @@ class SHAKE256T {
     Update(buf, 8);
   }
 
+  // Absorbs N bytes into two states at the same byte offset in lockstep.
+  static void Update2(SHAKE256T& a, const uint8_t* ba, SHAKE256T& b,
+                      const uint8_t* bb, size_t n) {
+    check(a.pos_ == b.pos_, "Update2: mismatched sponge offsets");
+    size_t pos = a.pos_;
+    uint8_t* da = reinterpret_cast<uint8_t*>(a.st_);
+    uint8_t* db = reinterpret_cast<uint8_t*>(b.st_);
+    if (pos != 0) {
+      const size_t take = (n < kRate - pos) ? n : (kRate - pos);
+      for (size_t i = 0; i < take; ++i) {
+        da[pos + i] ^= ba[i];
+        db[pos + i] ^= bb[i];
+      }
+      pos += take;
+      ba += take;
+      bb += take;
+      n -= take;
+      if (pos == kRate) {
+        keccak_detail::keccak_f1600_x2(a.st_, b.st_);
+        pos = 0;
+      }
+    }
+    while (n >= kRate) {
+      for (size_t i = 0; i < 17; ++i) {
+        uint64_t la, lb;
+        std::memcpy(&la, ba + 8 * i, 8);
+        std::memcpy(&lb, bb + 8 * i, 8);
+        a.st_[i] ^= la;
+        b.st_[i] ^= lb;
+      }
+      keccak_detail::keccak_f1600_x2(a.st_, b.st_);
+      ba += kRate;
+      bb += kRate;
+      n -= kRate;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      da[pos + i] ^= ba[i];
+      db[pos + i] ^= bb[i];
+    }
+    a.pos_ = b.pos_ = pos + n;
+  }
+
+  // Finalizes two states at the same byte offset in lockstep.
+  static void DigestData2(SHAKE256T& a, uint8_t out_a[/* kDigestSize */],
+                          SHAKE256T& b, uint8_t out_b[/* kDigestSize */]) {
+    check(a.pos_ == b.pos_, "DigestData2: mismatched sponge offsets");
+    uint8_t* da = reinterpret_cast<uint8_t*>(a.st_);
+    uint8_t* db = reinterpret_cast<uint8_t*>(b.st_);
+    da[a.pos_] ^= 0x1fu;
+    da[kRate - 1] ^= 0x80u;
+    db[b.pos_] ^= 0x1fu;
+    db[kRate - 1] ^= 0x80u;
+    keccak_detail::keccak_f1600_x2(a.st_, b.st_);
+    if constexpr (kDigestSize <= kRate) {
+      std::memcpy(out_a, a.st_, kDigestSize);
+      std::memcpy(out_b, b.st_, kDigestSize);
+    } else {
+      size_t rem = kDigestSize;
+      uint8_t *pa = out_a, *pb = out_b;
+      while (rem > kRate) {
+        std::memcpy(pa, a.st_, kRate);
+        std::memcpy(pb, b.st_, kRate);
+        pa += kRate;
+        pb += kRate;
+        rem -= kRate;
+        keccak_detail::keccak_f1600_x2(a.st_, b.st_);
+      }
+      std::memcpy(pa, a.st_, rem);
+      std::memcpy(pb, b.st_, rem);
+    }
+    a.pos_ = b.pos_ = 0;
+  }
+
+  // Hashes two independent (L || R) pairs of length kDigestSize each.
+  static void Hash2Pair(const uint8_t* l0, const uint8_t* r0, uint8_t* out0,
+                        const uint8_t* l1, const uint8_t* r1, uint8_t* out1) {
+    SHAKE256T h0, h1;
+    Update2(h0, l0, h1, l1, kDigestSize);
+    Update2(h0, r0, h1, r1, kDigestSize);
+    DigestData2(h0, out0, h1, out1);
+  }
+
  private:
-  EVP_MD_CTX* ctx_;
+  uint64_t st_[25]{};
+  size_t pos_ = 0;
 };
 
 using SHAKE256 = SHAKE256T<kSHAKE256DigestSize>;
@@ -164,32 +287,22 @@ class ShakePRFT {
   static constexpr size_t kKeySize = kDigestBytes;
   static constexpr size_t kOutputSize = 136;
 
-  explicit ShakePRFT(const uint8_t key[/*kKeySize*/])
-      : keyed_(EVP_MD_CTX_new()), ctx_(EVP_MD_CTX_new()) {
-    check(keyed_ != nullptr && ctx_ != nullptr, "EVP_MD_CTX_new failed");
-    check(EVP_DigestInit_ex(keyed_, EVP_shake256(), nullptr) == 1 &&
-              EVP_DigestUpdate(keyed_, key, kKeySize) == 1,
-          "SHAKE256 PRF key setup failed");
-  }
-
-  ~ShakePRFT() {
-    EVP_MD_CTX_free(ctx_);
-    EVP_MD_CTX_free(keyed_);
+  explicit ShakePRFT(const uint8_t key[/*kKeySize*/]) {
+    keyed_.Update(key, kKeySize);
   }
 
   ShakePRFT(const ShakePRFT&) = delete;
   ShakePRFT& operator=(const ShakePRFT&) = delete;
 
   void Eval(uint8_t out[/*kOutputSize*/], uint8_t in[/*kPRFInputSize*/]) {
-    check(EVP_MD_CTX_copy_ex(ctx_, keyed_) == 1 &&
-              EVP_DigestUpdate(ctx_, in, kPRFInputSize) == 1 &&
-              EVP_DigestFinalXOF(ctx_, out, kOutputSize) == 1,
-          "SHAKE256 PRF failed");
+    SHAKE256T<kOutputSize> h;
+    h.CopyState(keyed_);
+    h.Update(in, kPRFInputSize);
+    h.DigestData(out);
   }
 
  private:
-  EVP_MD_CTX* keyed_;  // has absorbed the key
-  EVP_MD_CTX* ctx_;    // one evaluation
+  SHAKE256T<kOutputSize> keyed_;  // has absorbed the key
 };
 
 using ShakePRF = ShakePRFT<kSHAKE256DigestSize>;

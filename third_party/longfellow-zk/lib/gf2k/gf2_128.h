@@ -68,11 +68,8 @@ class GF2_128 {
     Elt() : n{} {}
     explicit Elt(N n_) : n(n_) {}
 
-    // Don't bother using SIMD instructions for comparisons,
-    // otherwise we have to complicate the sysdep API surface.
-    // Unpack into uint64[2] and compute manually.
-    bool operator==(const Elt& y) const { return unpack() == y.unpack(); }
-    bool operator!=(const Elt& y) const { return !operator==(y); }
+    bool operator==(const Elt& y) const { return gf2_128_eq(n, y.n); }
+    bool operator!=(const Elt& y) const { return !gf2_128_eq(n, y.n); }
 
     // Returns the coefficient of x^i in the polynomial.
     uint8_t operator[](size_t i) const {
@@ -110,6 +107,18 @@ class GF2_128 {
       beta_[i] = mulf(beta_[i - 1], g);
     }
 
+    // 8 KB byte-lookup tables for branchless of_scalar() (kSubFieldBits <= 16).
+    for (size_t b = 0; b < kSubFieldBytes; ++b) {
+      of_scalar_lut_[b][0] = zero();
+      for (size_t bit = 0; bit < 8; ++bit) {
+        const Elt& bk = beta_[8 * b + bit];
+        const size_t step = size_t(1) << bit;
+        for (size_t v = 0; v < step; ++v) {
+          of_scalar_lut_[b][v + step] = addf(of_scalar_lut_[b][v], bk);
+        }
+      }
+    }
+
     // Reduce the basis to row-echelon form
     beta_ref();
 
@@ -124,6 +133,13 @@ class GF2_128 {
         const std::array<uint64_t, 2> r = eu.first.u64();
         solved_[256 * k + v] = Solved{{r[0], r[1]}, eu.second};
       }
+    }
+
+    // Minimal polynomial of subfield generator g: g^{kSubFieldBits} = of_scalar(subfield_poly_).
+    {
+      const auto eu = solve(mulf(beta_[kSubFieldBits - 1], g));
+      check(eu.first == N1{}, "subfield minimal polynomial");
+      subfield_poly_ = eu.second;
     }
 
     // Evaluation points.  We use g^i for these as well
@@ -157,13 +173,11 @@ class GF2_128 {
   // The bits of u are the coordinates with respect to the basis
   // beta_[] of the subfield.
   Elt of_scalar(uint64_t u) const {
-    Elt t = zero();
-    for (size_t k = 0; k < kSubFieldBits; ++k, u >>= 1) {
-      if (u & 1) {
-        add(t, beta_[k]);
-      }
+    check((u >> kSubFieldBits) == 0, "of_scalar(u), too many bits");
+    Elt t = of_scalar_lut_[0][u & 0xff];
+    for (size_t b = 1; b < kSubFieldBytes; ++b) {
+      add(t, of_scalar_lut_[b][(u >> (8 * b)) & 0xff]);
     }
-    check(u == 0, "of_scalar(u), too many bits");
     return t;
   }
 
@@ -231,6 +245,14 @@ class GF2_128 {
     }
   }
 
+  uint64_t subfield_poly() const { return subfield_poly_; }
+
+  uint64_t to_scalar_subfield(const Elt& x) const {
+    auto eu = solve(x);
+    check(eu.first == N1{}, "eu.first == N1{}");
+    return eu.second;
+  }
+
   // functional interface
   Elt addf(const Elt& x, const Elt& y) const {
     return Elt{gf2_128_add(x.n, y.n)};
@@ -248,38 +270,50 @@ class GF2_128 {
   void sub(Elt& a, const Elt& y) const { a = subf(a, y); }
   void mul(Elt& a, const Elt& y) const { a = mulf(a, y); }
 
-  // Products without reduction (not upstream): W.t[0] + x^64 W.t[1] +
-  // x^128 W.t[2]. Their sums are coordinate-wise XORs; reduce_wide()
-  // gives the element, the same as mulf() for one product.
+  // Unreduced 256-bit product lo + x^128 * hi (32 bytes, 2 SIMD registers).
   struct Wide {
-    N t[3];
+    N lo, hi;
   };
   static Wide zero_wide() {
     const N z = gf2_128_of_uint64x2({0, 0});
-    return Wide{{z, z, z}};
+    return Wide{z, z};
   }
   static Wide mul_wide(const Elt& x, const Elt& y) {
     Wide w;
-    gf2_128_mul_wide(x.n, y.n, w.t);
+    gf2_128_mul_wide(x.n, y.n, w.lo, w.hi);
     return w;
   }
   static Wide add_wide(const Wide& a, const Wide& b) {
-    return Wide{{gf2_128_add(a.t[0], b.t[0]), gf2_128_add(a.t[1], b.t[1]),
-                 gf2_128_add(a.t[2], b.t[2])}};
+    return Wide{gf2_128_add(a.lo, b.lo), gf2_128_add(a.hi, b.hi)};
   }
-  static Elt reduce_wide(const Wide& w) { return Elt{gf2_128_reduce_wide(w.t)}; }
-  // x^K X for K < 128.
+  static Elt reduce_wide(const Wide& w) {
+    return Elt{gf2_128_reduce_wide(w.lo, w.hi)};
+  }
+  // Multiplies unreduced 255-bit Wide by x (pure SIMD).
+  static Wide shift_wide_1(const Wide& w) {
+    Wide r;
+    gf2_128_shift_wide_1(w.lo, w.hi, r.lo, r.hi);
+    return r;
+  }
+  // Multiplies 128-bit x by x^121 into Wide (pure SIMD).
+  static Wide shift_121(const Elt& x) {
+    Wide r;
+    gf2_128_shift_121(x.n, r.lo, r.hi);
+    return r;
+  }
+  // General x^K * X for K < 128.
   static Wide shift_wide(const Elt& x, size_t k) {
+    if (k == 121) return shift_121(x);
+    if (k == 1) return shift_wide_1(Wide{x.n, gf2_128_of_uint64x2({0, 0})});
     const std::array<uint64_t, 2> a = uint64x2_of_gf2_128(x.n);
-    uint64_t s[4] = {0, 0, 0, 0};  // a << k, by 64-bit words
+    uint64_t s[4] = {0, 0, 0, 0};
     const size_t w = k / 64, b = k % 64;
     for (size_t i = 0; i < 2; ++i) {
       s[i + w] ^= a[i] << b;
       if (b != 0) s[i + w + 1] ^= a[i] >> (64 - b);
     }
-    const N zero = gf2_128_of_uint64x2({0, 0});
-    return Wide{{gf2_128_of_uint64x2({s[0], s[1]}), zero,
-                 gf2_128_of_uint64x2({s[2], s[3]})}};
+    return Wide{gf2_128_of_uint64x2({s[0], s[1]}),
+                gf2_128_of_uint64x2({s[2], s[3]})};
   }
   void neg(Elt& a) const { /* noop */ }
   void invert(Elt& a) const { a = invertf(a); }
@@ -406,6 +440,8 @@ class GF2_128 {
     uint64_t u;
   };
   std::vector<Solved> solved_;
+  Elt of_scalar_lut_[kSubFieldBytes][256];
+  uint64_t subfield_poly_ = 0;
 
   Elt poly_evaluation_points_[kNPolyEvaluationPoints];
   Elt newton_denominators_[kNPolyEvaluationPoints][kNPolyEvaluationPoints];

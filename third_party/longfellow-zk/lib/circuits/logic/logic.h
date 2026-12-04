@@ -88,6 +88,8 @@ class Logic {
   EltW mul(const Elt& k, const EltW& a, const EltW& b) const {
     return bk_->mul(k, a, b);
   }
+  EltW linear(const EltW& a) const { return bk_->linear(a); }
+  EltW linear(const Elt& k, const EltW& a) const { return bk_->linear(k, a); }
 
   EltW ax(const Elt& a, const EltW& x) const { return bk_->ax(a, x); }
   EltW axy(const Elt& a, const EltW& x, const EltW& y) const {
@@ -976,6 +978,9 @@ class Logic {
     assert_is_bit(x);
     return x;
   }
+  // Public bit input supplied by the verifier: already guaranteed 0/1, so no
+  // assert_is_bit gate is emitted.
+  BitW public_input() const { return BitW(bk_->input_wire(), f_); }
   void output(const EltW& x, size_t i) const { bk_->output_wire(x, i); }
   void output(const BitW& x, size_t i) const { output(eval(x), i); }
 
@@ -984,6 +989,15 @@ class Logic {
     bitvec<N> r;
     for (size_t i = 0; i < N; ++i) {
       r[i] = input();
+    }
+    return r;
+  }
+
+  template <size_t N>
+  bitvec<N> vpublic_input() const {
+    bitvec<N> r;
+    for (size_t i = 0; i < N; ++i) {
+      r[i] = public_input();
     }
     return r;
   }

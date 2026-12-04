@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 #include "util/crypto.h"
@@ -113,11 +114,34 @@ class MerkleTreeT {
   }
 
   DigestType build_tree() {
-    for (size_t i = n_; i-- > 1;) {
+    using HashType = typename Crypto::Hash;
+    size_t i = n_;
+    if constexpr (HasBatch2<HashType>::value) {
+      // Nodes (i-1) and (i-2) read children >= 2*(i-2); independent of (i-1)
+      // whenever 2*(i-2) > i-1, i.e., i >= 4 (node indices >= 3 and >= 2).
+      while (i >= 4) {
+        const size_t a = i - 1;
+        const size_t b = i - 2;
+        HashType::Hash2Pair(layers_[2 * a].data, layers_[2 * a + 1].data,
+                            layers_[a].data, layers_[2 * b].data,
+                            layers_[2 * b + 1].data, layers_[b].data);
+        i -= 2;
+      }
+    }
+    while (i-- > 1) {
       layers_[i] = DigestType::hash2(layers_[2 * i], layers_[2 * i + 1]);
     }
     return layers_[1];
   }
+
+ private:
+  template <class H, class = void>
+  struct HasBatch2 : std::false_type {};
+  template <class H>
+  struct HasBatch2<H, std::void_t<decltype(H::kHasBatch2)>>
+      : std::bool_constant<H::kHasBatch2> {};
+
+ public:
 
   // Compressed Merkle proofs over a set POS[NP] of leaves.
   //

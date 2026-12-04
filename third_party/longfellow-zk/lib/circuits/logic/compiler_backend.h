@@ -42,6 +42,8 @@ class CompilerBackend {
   V mul(const V& a, const V& b) const { return q_->mul(a, b); }
   V mul(const Elt& a, const V& b) const { return q_->mul(a, b); }
   V mul(const Elt& a, const V& b, const V& c) const { return q_->mul(a, b, c); }
+  V linear(const V& a) const { return q_->linear(a); }
+  V linear(const Elt& k, const V& a) const { return q_->linear(k, a); }
   V konst(const Elt& a) const { return q_->konst(a); }
 
   V ax(const Elt& a, const V& x) const { return q_->mul(a, x); }

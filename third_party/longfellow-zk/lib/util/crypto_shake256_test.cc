@@ -90,5 +90,55 @@ TEST(ShakePRF, KnownAnswer) {
   }
 }
 
+TEST(SHAKE256, Batch2MatchesSingleAndOpenSSL) {
+  uint8_t msg_a[600], msg_b[600];
+  for (size_t i = 0; i < sizeof(msg_a); ++i) {
+    msg_a[i] = static_cast<uint8_t>((i * 37 + 11) & 0xff);
+    msg_b[i] = static_cast<uint8_t>((i * 73 + 5) & 0xff);
+  }
+  const size_t lengths[] = {0, 1, 48, 64, 135, 136, 137, 272, 413, 600};
+  for (size_t len : lengths) {
+    SHAKE256 sa, sb, ba, bb;
+    // Feed in chunks (including non-rate-aligned prefix like Ligero nonces).
+    const size_t split = len > 48 ? 48 : len / 2;
+    sa.Update(msg_a, split);
+    sa.Update(msg_a + split, len - split);
+    sb.Update(msg_b, split);
+    sb.Update(msg_b + split, len - split);
+    SHAKE256::Update2(ba, msg_a, bb, msg_b, split);
+    SHAKE256::Update2(ba, msg_a + split, bb, msg_b + split, len - split);
+
+    uint8_t da1[kSHAKE256DigestSize], db1[kSHAKE256DigestSize];
+    uint8_t da2[kSHAKE256DigestSize], db2[kSHAKE256DigestSize];
+    sa.DigestData(da1);
+    sb.DigestData(db1);
+    SHAKE256::DigestData2(ba, da2, bb, db2);
+    EXPECT_EQ(hex(da2, sizeof(da2)), hex(da1, sizeof(da1))) << "len=" << len;
+    EXPECT_EQ(hex(db2, sizeof(db2)), hex(db1, sizeof(db1))) << "len=" << len;
+
+    // Cross-check against OpenSSL EVP_shake256.
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    ASSERT_NE(ctx, nullptr);
+    uint8_t ref[kSHAKE256DigestSize];
+    ASSERT_EQ(EVP_DigestInit_ex(ctx, EVP_shake256(), nullptr), 1);
+    ASSERT_EQ(EVP_DigestUpdate(ctx, msg_a, len), 1);
+    ASSERT_EQ(EVP_DigestFinalXOF(ctx, ref, sizeof(ref)), 1);
+    EVP_MD_CTX_free(ctx);
+    EXPECT_EQ(hex(da1, sizeof(da1)), hex(ref, sizeof(ref))) << "len=" << len;
+  }
+
+  // Verify Hash2Pair against two single-lane hashes.
+  uint8_t out0[kSHAKE256DigestSize], out1[kSHAKE256DigestSize];
+  uint8_t ref0[kSHAKE256DigestSize], ref1[kSHAKE256DigestSize];
+  SHAKE256::Hash2Pair(msg_a, msg_a + 48, out0, msg_b, msg_b + 48, out1);
+  SHAKE256 r0, r1;
+  r0.Update(msg_a, 96);
+  r0.DigestData(ref0);
+  r1.Update(msg_b, 96);
+  r1.DigestData(ref1);
+  EXPECT_EQ(hex(out0, sizeof(out0)), hex(ref0, sizeof(ref0)));
+  EXPECT_EQ(hex(out1, sizeof(out1)), hex(ref1, sizeof(ref1)));
+}
+
 }  // namespace
 }  // namespace proofs

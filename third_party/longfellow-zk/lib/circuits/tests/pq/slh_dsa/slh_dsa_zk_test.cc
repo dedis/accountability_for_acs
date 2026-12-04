@@ -84,6 +84,20 @@ void CheckStepCircuitSize() {
   printf("n=%zu: nl=%zu ninputs=%zu npub=%zu wires=%zu nterms=%zu "
          "(one-block ninputs=%zu)\n",
          n, c->nl, c->ninputs, c->npub_in, wires, c->nterms(), c1->ninputs);
+  auto cw = SlhDsaZk<P>::make_wots_circuit(1);
+  auto cm = SlhDsaZk<P>::make_merkle_circuit(1);
+  ASSERT_NE(cw, nullptr);
+  ASSERT_NE(cm, nullptr);
+  size_t wwires = 0;
+  for (size_t ly = 0; ly < cw->nl; ++ly) {
+    printf("wots n=%zu layer %2zu: nw=%7zu nterms=%8zu\n", n, ly,
+           size_t(cw->l[ly].nw), cw->l[ly].nterms());
+    wwires += cw->l[ly].nw;
+  }
+  printf("wots n=%zu: nl=%zu ninputs=%zu npub=%zu wires=%zu nterms=%zu "
+         "(merkle nl=%zu ninputs=%zu nterms=%zu)\n",
+         n, cw->nl, cw->ninputs, cw->npub_in, wwires, cw->nterms(), cm->nl,
+         cm->ninputs, cm->nterms());
 }
 
 TEST(SlhDsaZk, StepCircuitSize) {

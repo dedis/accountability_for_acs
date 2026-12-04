@@ -177,6 +177,26 @@ class ProverLayers {
       max_wires = std::max<corner_t>(max_wires, circ->l[l].nw);
       max_terms = std::max<size_t>(max_terms, circ->l[l].quad->size());
     }
+    corner_t max_used = 0;
+    {
+      std::vector<uint32_t> seen(max_wires, 0);
+      for (size_t l = 0; l < nl; ++l) {
+        const uint32_t tag = static_cast<uint32_t>(l + 1);
+        corner_t used = 0;
+        for (const auto& ec : *circ->l[l].quad) {
+          const corner_t r(ec.h[0]), ll(ec.h[1]);
+          if (seen[r] != tag) {
+            seen[r] = tag;
+            ++used;
+          }
+          if (seen[ll] != tag) {
+            seen[ll] = tag;
+            ++used;
+          }
+        }
+        max_used = std::max<corner_t>(max_used, used);
+      }
+    }
 
     // Evaluation; its buffers are allocated once for all layers.
     std::vector<ecorner> terms(max_terms);
@@ -211,12 +231,20 @@ class ProverLayers {
       return false;
     }
 
-    // Sumcheck, with one buffer of the layer after its first two copy
-    // rounds (a quarter of the copies; half for two copies), one of the EQ
-    // sums of the pairs of copies and one of a wire scaled by them
-    // (copy_rounds).
-    Dense<Field> work(nc <= 2 ? (nc + 1) / 2 : (nc + 3) / 4, max_wires);
-    std::vector<Elt> eqx((nc + 1) / 2), scaled((nc + 3) / 4);
+    // Sumcheck, with one buffer of the layer after the packed copy rounds
+    // (1/8 of the copies in characteristic two when logc >= 3, a quarter for
+    // two packed rounds, half for one), storing only wires referenced by
+    // EQUAD, plus EQ pair sums and a scaled-wire scratch buffer.
+    const corner_t nc_work =
+        (Field::kCharacteristicTwo && circ->logc >= 3)
+            ? (nc + 7) / 8
+            : (circ->logc >= 2 ? (nc + 3) / 4 : (nc + 1) / 2);
+    const size_t work_cap =
+        circ->logc <= 1
+            ? size_t(nc_work) * max_wires
+            : std::max<size_t>(max_wires, size_t(nc_work) * max_used);
+    Dense<Field> work(1, work_cap);
+    std::vector<Elt> eqx((nc + 1) / 2), scaled(nc_work);
     auto run = [&](size_t ly, Eqs<Field>* EQ, HQuad<Field>* EQUAD,
                    const Elt& alpha) {
       if (ly + 1 < nl && in[ly] == nullptr) {
@@ -352,8 +380,7 @@ class ProverLayers {
     const Elt zero = F.zero();
     Elt* Vg = &row[0];
     std::vector<uint64_t> acc(W.words());
-    std::vector<typename Coords::Scalar> srow(
-        (Coords::kOn && !Field::kCharacteristicTwo) ? n0 : 0);
+    std::vector<typename Coords::Scalar> srow(Coords::kOn ? n0 : 0);
     for (corner_t g = 0; g < nv; ++g) {
       if constexpr (Field::kCharacteristicTwo) {
         // In characteristic two, a sum of products of bit wires with
@@ -388,14 +415,19 @@ class ProverLayers {
           continue;
         }
       }
-      if constexpr (Coords::kOn && !Field::kCharacteristicTwo) {
+      if constexpr (Coords::kOn) {
         // Terms with base-field coefficients on bit or base-coordinate
-        // wires (all of the ML-DSA circuits over Fq^12): the output is
-        // computed in the base field. Same values as eval_term.
+        // wires (ML-DSA over Fq^12 and GF(2^16) Frobenius layers over
+        // GF2_128Ext): the output is computed in the base field.
+        const auto zb = F.base_field().zero();
         bool base = true;
         for (size_t t = start[g]; t < start[g + 1]; ++t) {
           const ecorner& ec = terms[t];
-          base &= F.in_subfield(ec.v) && W.in_base(corner_t(ec.h[0])) &&
+          bool v_in_base = true;
+          for (size_t k = 1; k < std::size(ec.v.e); ++k) {
+            v_in_base &= ec.v.e[k] == zb;
+          }
+          base &= v_in_base && W.in_base(corner_t(ec.h[0])) &&
                   W.in_base(corner_t(ec.h[1]));
         }
         if (base) {
@@ -406,7 +438,7 @@ class ProverLayers {
             out->set_base(g, srow.data());
           } else {
             for (corner_t c = 0; c < n0; ++c) {
-              if (srow[c] != F.base_field().zero()) return false;
+              if (srow[c] != zb) return false;
             }
           }
           continue;
@@ -444,10 +476,34 @@ class ProverLayers {
       const ecorner& ec = terms[t];
       const Scalar v = ec.v.e[0];
       const bool assert0 = v == zero;
-      const uint64_t* ba = W.bits(corner_t(ec.h[1]));
-      const uint64_t* bb = W.bits(corner_t(ec.h[0]));
-      const Scalar* sa = W.base(corner_t(ec.h[1]));
-      const Scalar* sb = W.base(corner_t(ec.h[0]));
+      const bool unit = v == one;
+      const corner_t h1(ec.h[1]), h0(ec.h[0]);
+      const uint64_t* ba = W.bits(h1);
+      const uint64_t* bb = W.bits(h0);
+      const Scalar* sa = W.base(h1);
+      const Scalar* sb = W.base(h0);
+      // Fast paths avoiding redundant multiplications by 1 (wire 0 and unit v).
+      if (!assert0 && h0 == 0 && bb != nullptr && is_all_ones_bits(W, 0, n0)) {
+        if (sa != nullptr) {
+          if (unit) {
+            for (corner_t c = 0; c < n0; ++c) B.add(S[c], sa[c]);
+          } else {
+            for (corner_t c = 0; c < n0; ++c) B.add(S[c], B.mulf(v, sa[c]));
+          }
+          continue;
+        }
+        if (ba != nullptr) {
+          const Scalar pick[2] = {zero, v};
+          for (corner_t c = 0; c < n0; ++c) {
+            B.add(S[c], pick[(ba[c / 64] >> (c % 64)) & 1]);
+          }
+          continue;
+        }
+      }
+      if (!assert0 && unit && sa != nullptr && sb != nullptr) {
+        for (corner_t c = 0; c < n0; ++c) B.add(S[c], B.mulf(sa[c], sb[c]));
+        continue;
+      }
       bool nonzero = false;
       for (corner_t c = 0; c < n0; ++c) {
         const Scalar a =
@@ -458,7 +514,7 @@ class ProverLayers {
         if (assert0) {
           nonzero |= x != zero;
         } else {
-          B.add(S[c], B.mulf(v, x));
+          B.add(S[c], unit ? x : B.mulf(v, x));
         }
       }
       if (nonzero) return false;
@@ -779,50 +835,167 @@ class ProverLayers {
     return rnd;
   }
 
-  // The copy rounds FIRST, ..., LOGC - 1 of layer() on the dense W, for NC
-  // copies, with CLAIM the claim of round FIRST (Round). The terms come in
-  // runs of one wire r (about two terms per run in the sponge circuits):
-  // SCALED[c] = E[c / 2] W[r, c] is computed once per run, so a pure pair
-  // takes two multiplications per term.
+  static constexpr corner_t kUnusedWire = ~corner_t(0);
+
+  struct GroupedTerm {
+    corner_t l_slot;
+    index_t eq_i;
+  };
+
+  static bool is_all_ones_bits(const PackedLayer& W, corner_t w,
+                               corner_t nbits) {
+    if (w >= W.n1()) return false;
+    const uint64_t* b = W.bits(w);
+    if (b == nullptr) return false;
+    const size_t full_words = nbits / 64;
+    for (size_t k = 0; k < full_words; ++k) {
+      if (b[k] != ~uint64_t(0)) return false;
+    }
+    const size_t rem = nbits % 64;
+    if (rem != 0) {
+      const uint64_t mask = (uint64_t(1) << rem) - 1;
+      if ((b[full_words] & mask) != mask) return false;
+    }
+    return true;
+  }
+
+  static void fold16(const Elt cls[16], Elt& o0, Elt& o1, Elt& o2, Elt& o3,
+                     const Field& F) {
+    Elt slo[4], shi[4];
+    for (size_t a = 1; a < 4; ++a) {
+      Elt sl = cls[a], sh = cls[a << 2];
+      for (size_t b = 1; b < 4; ++b) {
+        F.add(sl, cls[(b << 2) | a]);
+        F.add(sh, cls[(a << 2) | b]);
+      }
+      slo[a] = sl;
+      shi[a] = sh;
+    }
+    F.add(o0, F.addf(slo[1], slo[3]));
+    F.add(o1, F.addf(slo[2], slo[3]));
+    F.add(o2, F.addf(shi[1], shi[3]));
+    F.add(o3, F.addf(shi[2], shi[3]));
+  }
+
+  static void fold64(const Elt cls[64], Elt& o0, Elt& o1, Elt& o2, Elt& o3,
+                     Elt& o4, Elt& o5, const Field& F) {
+    Elt slo[8], shi[8];
+    for (size_t a = 1; a < 8; ++a) {
+      Elt sl = cls[a], sh = cls[a << 3];
+      for (size_t b = 1; b < 8; ++b) {
+        F.add(sl, cls[(b << 3) | a]);
+        F.add(sh, cls[(a << 3) | b]);
+      }
+      slo[a] = sl;
+      shi[a] = sh;
+    }
+    F.add(o0, F.addf(F.addf(slo[1], slo[3]), F.addf(slo[5], slo[7])));
+    F.add(o1, F.addf(F.addf(slo[2], slo[3]), F.addf(slo[6], slo[7])));
+    F.add(o2, F.addf(F.addf(slo[4], slo[5]), F.addf(slo[6], slo[7])));
+    F.add(o3, F.addf(F.addf(shi[1], shi[3]), F.addf(shi[5], shi[7])));
+    F.add(o4, F.addf(F.addf(shi[2], shi[3]), F.addf(shi[6], shi[7])));
+    F.add(o5, F.addf(F.addf(shi[4], shi[5]), F.addf(shi[6], shi[7])));
+  }
+
+  // The copy rounds FIRST, ..., LOGC - 1 of layer() on the dense W (containing
+  // only the NUSED wires referenced by EQUAD, indexed by WIRE_SLOT), for NC
+  // copies, with CLAIM the claim of round FIRST (Round). Terms are grouped by
+  // wire r so each unique r forms one contiguous run: single-term runs avoid
+  // the SCALED buffer, multi-term runs precompute SCALED_T and SCALED_D once,
+  // and a constant-1 wire 0 skips SCALED and H2 completely.
   template <class Crypto>
   void copy_rounds(Proof<Field>* pr, const Proof<Field>* pad,
                    TranscriptSumcheck<Field, Crypto>& ts, bindings& bnd,
                    size_t ly, size_t first, corner_t nc, size_t logc,
                    Eqs<Field>* EQ, HQuad<Field>* EQUAD, Dense<Field>* W,
+                   const std::vector<size_t>& r_start,
+                   const std::vector<GroupedTerm>& gterms, corner_t slot0,
                    std::vector<Elt>& eqx, std::vector<Elt>& scaled, Elt claim,
                    const Field& F) {
+    const corner_t nused = W->n1_;
+    const Elt zero = F.zero(), one = F.one();
     for (size_t round = first; round < logc; ++round) {
       // BND.q[round] is still the copy binding of EQ: it is set below.
       const Round rd = begin_round(*EQ, round, nc, bnd.q[round], eqx, F);
       check(scaled.size() >= 2 * rd.nfull, "scaled buffer too small");
       const corner_t n0 = W->n0_;
-      const Elt zero = F.zero();
-      Sums s{zero, zero, zero, zero, zero};
-      corner_t run = W->n1_;  // the wire in SCALED, none yet
-      for (index_t i = 0; i < EQUAD->n_; ++i) {
-        const corner_t r(EQUAD->hc_[i].h[0]);
-        const Elt* a = &W->v_[n0 * r];
-        const Elt* b = &W->v_[n0 * corner_t(EQUAD->hc_[i].h[1])];
-        if (r != run) {
-          run = r;
-          for (corner_t c = 0; c < 2 * rd.nfull; ++c) {
-            scaled[c] = F.mulf(eqx[c / 2], a[c]);
+      bool w0_ones = false;
+      if (slot0 != kUnusedWire && rd.nfull > 0) {
+        const Elt* a0 = &W->v_[n0 * slot0];
+        w0_ones = true;
+        for (corner_t c = 0; c < 2 * rd.nfull; ++c) {
+          if (a0[c] != one) {
+            w0_ones = false;
+            break;
           }
         }
-        auto ht = Mac::zero(F), h2 = Mac::zero(F);
-        for (corner_t p = 0; p < rd.nfull; ++p) {
-          const Elt* x = &scaled[2 * p];
-          const Elt* y = b + 2 * p;
-          Mac::mac(ht, x[rd.t], y[rd.t], F);
-          Mac::mac(h2, F.subf(x[1], x[0]), F.subf(y[1], y[0]), F);
-        }
-        const Elt& v = EQUAD->vc_[i].v;
-        F.add(s.ht, F.mulf(v, Mac::reduce(ht, F)));
-        F.add(s.h2, F.mulf(v, Mac::reduce(h2, F)));
-        const corner_t c = 2 * rd.nfull;
-        if (c < n0) {
-          last_pair(rd, a[c], c + 1 < n0 ? a[c + 1] : zero, b[c],
-                    c + 1 < n0 ? b[c + 1] : zero, v, s, F);
+      }
+      Sums s{zero, zero, zero, zero, zero};
+      const corner_t last_c = 2 * rd.nfull;
+      const bool has_last = last_c < n0;
+      for (corner_t rs = 0; rs < nused; ++rs) {
+        const size_t t0 = r_start[rs], t1 = r_start[rs + 1];
+        if (t0 == t1) continue;
+        const Elt* a = &W->v_[n0 * rs];
+        if (rs == slot0 && w0_ones) {
+          for (size_t t = t0; t < t1; ++t) {
+            const Elt* b = &W->v_[n0 * gterms[t].l_slot];
+            auto ht = Mac::zero(F);
+            for (corner_t p = 0; p < rd.nfull; ++p) {
+              Mac::mac(ht, eqx[p], b[2 * p + rd.t], F);
+            }
+            const Elt& v = EQUAD->vc_[gterms[t].eq_i].v;
+            F.add(s.ht, F.mulf(v, Mac::reduce(ht, F)));
+            if (has_last) {
+              last_pair(rd, a[last_c], last_c + 1 < n0 ? a[last_c + 1] : zero,
+                        b[last_c], last_c + 1 < n0 ? b[last_c + 1] : zero, v, s,
+                        F);
+            }
+          }
+        } else if (t1 - t0 == 1) {
+          const Elt* b = &W->v_[n0 * gterms[t0].l_slot];
+          auto ht = Mac::zero(F), h2 = Mac::zero(F);
+          for (corner_t p = 0; p < rd.nfull; ++p) {
+            const Elt& eqp = eqx[p];
+            const Elt a0 = a[2 * p], a1 = a[2 * p + 1];
+            const Elt b0 = b[2 * p], b1 = b[2 * p + 1];
+            Mac::mac(ht, F.mulf(eqp, rd.t == 0 ? a0 : a1),
+                     rd.t == 0 ? b0 : b1, F);
+            Mac::mac(h2, F.mulf(eqp, F.subf(a1, a0)), F.subf(b1, b0), F);
+          }
+          const Elt& v = EQUAD->vc_[gterms[t0].eq_i].v;
+          F.add(s.ht, F.mulf(v, Mac::reduce(ht, F)));
+          F.add(s.h2, F.mulf(v, Mac::reduce(h2, F)));
+          if (has_last) {
+            last_pair(rd, a[last_c], last_c + 1 < n0 ? a[last_c + 1] : zero,
+                      b[last_c], last_c + 1 < n0 ? b[last_c + 1] : zero, v, s,
+                      F);
+          }
+        } else {
+          for (corner_t p = 0; p < rd.nfull; ++p) {
+            const Elt& eqp = eqx[p];
+            const Elt a0 = a[2 * p], a1 = a[2 * p + 1];
+            scaled[2 * p] = F.mulf(eqp, rd.t == 0 ? a0 : a1);
+            scaled[2 * p + 1] = F.mulf(eqp, F.subf(a1, a0));
+          }
+          for (size_t t = t0; t < t1; ++t) {
+            const Elt* b = &W->v_[n0 * gterms[t].l_slot];
+            auto ht = Mac::zero(F), h2 = Mac::zero(F);
+            for (corner_t p = 0; p < rd.nfull; ++p) {
+              const Elt* x = &scaled[2 * p];
+              const Elt* y = b + 2 * p;
+              Mac::mac(ht, x[0], y[rd.t], F);
+              Mac::mac(h2, x[1], F.subf(y[1], y[0]), F);
+            }
+            const Elt& v = EQUAD->vc_[gterms[t].eq_i].v;
+            F.add(s.ht, F.mulf(v, Mac::reduce(ht, F)));
+            F.add(s.h2, F.mulf(v, Mac::reduce(h2, F)));
+            if (has_last) {
+              last_pair(rd, a[last_c], last_c + 1 < n0 ? a[last_c + 1] : zero,
+                        b[last_c], last_c + 1 < n0 ? b[last_c + 1] : zero, v, s,
+                        F);
+            }
+          }
         }
       }
       const Elt rnd = end_round(pr, pad, ts, ly, round, rd, s, claim, F);
@@ -832,17 +1005,86 @@ class ProverLayers {
     }
   }
 
+  // Expands WORK from dense NUSED wires (after all copy rounds, n0_ == 1) back
+  // to all W.n1() wires in-place, computing unused wires directly from W and
+  // the final EQ(bnd.q, c).
+  static void expand_unused_wires(const PackedLayer& W, size_t logc,
+                                  corner_t nc, const bindings& bnd,
+                                  const std::vector<corner_t>& wire_slot,
+                                  corner_t nused, Dense<Field>* work,
+                                  const Field& F) {
+    check(work->n0_ == 1, "work->n0_ == 1");
+    check(work->v_.size() >= W.n1(), "work buffer too small for expand");
+    if (nused == W.n1()) return;
+    Eqs<Field> eq_final(logc, nc, bnd.q, F);
+    const Elt* eqv = static_cast<const Dense<Field>&>(eq_final).v_.data();
+    const size_t words = W.words();
+    // wire_slot[w] <= w for all used w, so reverse order is safe in-place.
+    for (corner_t w = W.n1(); w-- > 0;) {
+      if (wire_slot[w] != kUnusedWire) {
+        work->v_[w] = work->v_[wire_slot[w]];
+        continue;
+      }
+      if (const uint64_t* b = W.bits(w)) {
+        Elt acc = F.zero();
+        for (size_t k = 0; k < words; ++k) {
+          uint64_t bits = b[k];
+          while (bits != 0) {
+            const unsigned bit = static_cast<unsigned>(__builtin_ctzll(bits));
+            F.add(acc, eqv[64 * k + bit]);
+            bits &= bits - 1;
+          }
+        }
+        work->v_[w] = acc;
+      } else if constexpr (HasBaseAcc<Field>::value) {
+        if (const auto* sb = W.base(w)) {
+          auto acc = F.base_acc();
+          for (corner_t c = 0; c < nc; ++c) {
+            F.mac_base(acc, eqv[c], sb[c]);
+          }
+          work->v_[w] = F.reduce_base(acc);
+          continue;
+        }
+        const auto f = W.full(w);
+        auto acc = Mac::zero(F);
+        for (corner_t c = 0; c < nc; ++c) {
+          Mac::mac(acc, eqv[c], f[c], F);
+        }
+        work->v_[w] = Mac::reduce(acc, F);
+      } else if constexpr (Coords::kOn && !Field::kCharacteristicTwo) {
+        if (const auto* sb = W.base(w)) {
+          auto acc = Mac::zero(F);
+          for (corner_t c = 0; c < nc; ++c) {
+            Mac::mac(acc, eqv[c], sb[c], F);
+          }
+          work->v_[w] = Mac::reduce(acc, F);
+          continue;
+        }
+        const auto f = W.full(w);
+        auto acc = Mac::zero(F);
+        for (corner_t c = 0; c < nc; ++c) {
+          Mac::mac(acc, eqv[c], f[c], F);
+        }
+        work->v_[w] = Mac::reduce(acc, F);
+      } else {
+        const auto f = W.full(w);
+        auto acc = Mac::zero(F);
+        for (corner_t c = 0; c < nc; ++c) {
+          Mac::mac(acc, eqv[c], f[c], F);
+        }
+        work->v_[w] = Mac::reduce(acc, F);
+      }
+    }
+    work->n1_ = W.n1();
+  }
+
   // layer() for the packed input W of NC copies (not upstream), with CLAIM
-  // the claim of the layer. The first two copy rounds read the packed wires
-  // (the second by round1()), and their binding writes the layer, with a
-  // quarter of the copies, into WORK (bind2(); with one copy round, its
-  // binding with half the copies); the other copy rounds run on WORK
-  // (copy_rounds). The copy rounds factor EQ out (Round); EQX holds the EQ
-  // sums of the pure pairs, SCALED is a buffer of copy_rounds(). In the
-  // first round, a pure pair adds E[p] W[r](T) W[l](T) and E[p] dW[r]
-  // dW[l], dW the difference of the two copies. When both wires are bit
-  // wires, these depend only on the four bits: the round adds E[p] into one
-  // of 16 classes. Same polynomials and values as layer().
+  // the claim of the layer. In characteristic two with logc >= 3, the first
+  // three copy rounds read the packed wires directly and bind into 1/8 of the
+  // copies (bind3()); otherwise the first two copy rounds read the packed
+  // wires and bind into a quarter (bind2()), or one round into half. Only
+  // wires referenced by EQUAD are stored in WORK during copy_rounds(); unused
+  // wires are bound once directly from W before hand_rounds().
   template <class Crypto>
   void layer_packed(Proof<Field>* pr, const Proof<Field>* pad,
                     TranscriptSumcheck<Field, Crypto>& ts, bindings& bnd,
@@ -853,10 +1095,8 @@ class ProverLayers {
     check(logw <= Proof<Field>::kMaxBindings, "logw <= kMaxBindings");
     check(logc <= Proof<Field>::kMaxBindings, "logc <= kMaxBindings");
     check(EQ->n() == W.n0(), "EQ->n() == W.n0()");
-    check(work->v_.size() >= (logc >= 2 ? (W.n0() + 3) / 4
-                                         : (W.n0() + 1) / 2) * W.n1(),
-          "work buffer too small");
     if (logc == 0) {
+      check(work->v_.size() >= W.n1(), "work buffer too small");
       W.unpack(*work);
       hand_rounds(pr, pad, ts, bnd, ly, logw, EQ, EQUAD, work, F,
                   /*lazy=*/true);
@@ -866,6 +1106,7 @@ class ProverLayers {
     const Round rd = begin_round(*EQ, 0, nc, bnd.q[0], eqx, F);
     const Elt zero = F.zero();
     const Elt value[2] = {zero, F.one()};
+    const bool w0_ones = is_all_ones_bits(W, 0, 2 * rd.nfull);
     // The values of wire I at copies C and C + 1 (zero past the last copy).
     auto pair = [&](corner_t i, corner_t c, Elt& x0, Elt& x1) {
       if (const uint64_t* b = W.bits(i)) {
@@ -883,8 +1124,8 @@ class ProverLayers {
       const corner_t r(EQUAD->hc_[i].h[0]);
       const corner_t l(EQUAD->hc_[i].h[1]);
       Elt ht = zero, h2 = zero;
-      if (!bit_pairs(r, l, W, rd, eqx, ht, h2, F) &&
-          !base_pairs(r, l, W, rd, eqx, ht, h2, F)) {
+      if (!bit_pairs(r, l, r == 0 && w0_ones, W, rd, eqx, ht, h2, F) &&
+          !base_pairs(r, l, r == 0 && w0_ones, W, rd, eqx, ht, h2, F)) {
         full_pairs(r, l, W, rd, eqx, ht, h2, F);
       }
       const Elt& v = EQUAD->vc_[i].v;
@@ -903,12 +1144,49 @@ class ProverLayers {
     EQ->bind(rnd, F);
 
     if (logc >= 2) {
-      // The second round from the packed input too; WORK holds the layer
-      // bound by both rounds.
+      // Build dense slot map for wires referenced by EQUAD and group terms by r.
+      std::vector<corner_t> wire_slot(W.n1(), kUnusedWire);
+      for (index_t i = 0; i < EQUAD->n_; ++i) {
+        wire_slot[corner_t(EQUAD->hc_[i].h[0])] = 0;
+        wire_slot[corner_t(EQUAD->hc_[i].h[1])] = 0;
+      }
+      corner_t nused = 0;
+      for (corner_t w = 0; w < W.n1(); ++w) {
+        if (wire_slot[w] != kUnusedWire) wire_slot[w] = nused++;
+      }
+      std::vector<size_t> r_start(nused + 1, 0);
+      for (index_t i = 0; i < EQUAD->n_; ++i) {
+        ++r_start[wire_slot[corner_t(EQUAD->hc_[i].h[0])] + 1];
+      }
+      for (corner_t rs = 0; rs < nused; ++rs) r_start[rs + 1] += r_start[rs];
+      std::vector<GroupedTerm> gterms(EQUAD->n_);
+      {
+        std::vector<size_t> pos = r_start;
+        for (index_t i = 0; i < EQUAD->n_; ++i) {
+          const corner_t rs = wire_slot[corner_t(EQUAD->hc_[i].h[0])];
+          const corner_t ls = wire_slot[corner_t(EQUAD->hc_[i].h[1])];
+          gterms[pos[rs]++] = GroupedTerm{ls, i};
+        }
+      }
+      const corner_t slot0 = W.n1() > 0 ? wire_slot[0] : kUnusedWire;
+
       round1(pr, pad, ts, bnd, ly, nc, EQ, EQUAD, W, rnd, eqx, claim, F);
-      bind2(W, rnd, bnd.q[1], work, F);
-      copy_rounds(pr, pad, ts, bnd, ly, 2, nc, logc, EQ, EQUAD, work, eqx,
-                  scaled, claim, F);
+      size_t first = 2;
+      if constexpr (Field::kCharacteristicTwo) {
+        if (logc >= 3) {
+          round2(pr, pad, ts, bnd, ly, nc, EQ, EQUAD, W, rnd, bnd.q[1], eqx,
+                 claim, F);
+          bind3(W, rnd, bnd.q[1], bnd.q[2], wire_slot, nused, work, F);
+          first = 3;
+        } else {
+          bind2(W, rnd, bnd.q[1], wire_slot, nused, work, F);
+        }
+      } else {
+        bind2(W, rnd, bnd.q[1], wire_slot, nused, work, F);
+      }
+      copy_rounds(pr, pad, ts, bnd, ly, first, nc, logc, EQ, EQUAD, work,
+                  r_start, gterms, slot0, eqx, scaled, claim, F);
+      expand_unused_wires(W, logc, nc, bnd, wire_slot, nused, work, F);
       hand_rounds(pr, pad, ts, bnd, ly, logw, EQ, EQUAD, work, F,
                   /*lazy=*/true);
       return;
@@ -917,6 +1195,7 @@ class ProverLayers {
     // One copy round: bind it, WORK[w, p] = W[w, 2p] + rnd (W[w, 2p + 1]
     // - W[w, 2p]), with W[w, n0] = 0.
     const corner_t npairs = rd.npairs;
+    check(work->v_.size() >= npairs * W.n1(), "work buffer too small");
     work->n0_ = npairs;
     work->n1_ = W.n1();
     Elt bound[4];
@@ -941,7 +1220,7 @@ class ProverLayers {
       }
     }
     hand_rounds(pr, pad, ts, bnd, ly, logw, EQ, EQUAD, work, F,
-                  /*lazy=*/true);
+                /*lazy=*/true);
   }
 
   // The second copy round of layer_packed() (not upstream), from the packed
@@ -965,6 +1244,7 @@ class ProverLayers {
     const Elt zero = F.zero();
     const Elt value[2] = {zero, F.one()};
     const Elt r0sq = F.mulf(r0, r0);
+    const bool w0_ones = is_all_ones_bits(W, 0, 4 * rd.nfull);
     // Entry E of wire I as an element (zero past the last entry).
     auto entry = [&](corner_t i, corner_t e) {
       const uint64_t* b = W.bits(i);
@@ -983,15 +1263,28 @@ class ProverLayers {
       // H[0]: the coefficients of sum E[p] v_r(T) v_l(T), H[1] of sum E[p]
       // dv_r dv_l.
       Elt h[2][3] = {{zero, zero, zero}, {zero, zero, zero}};
-      if (!round1_bits(r, l, W, rd, eqx, h, F) &&
-          !round1_base(r, l, W, rd, eqx, h, F)) {
-        round1_full(r, l, rd, eqx, entry, h, F);
-      }
+      const bool r_one = r == 0 && w0_ones;
       const Elt& v = EQUAD->vc_[i].v;
-      for (size_t k = 0; k < 2; ++k) {
-        const Elt hk = F.addf(h[k][0], F.addf(F.mulf(r0, h[k][1]),
-                                             F.mulf(r0sq, h[k][2])));
-        F.add(k == 0 ? s.ht : s.h2, F.mulf(v, hk));
+      if (round1_bits(r, l, r_one, W, rd, eqx, h, F)) {
+        const Elt h0 = F.addf(
+            h[0][0],
+            r_one ? F.mulf(r0, h[0][1])
+                  : F.addf(F.mulf(r0, h[0][1]), F.mulf(r0sq, h[0][2])));
+        F.add(s.ht, F.mulf(v, h0));
+        if (!r_one) {
+          const Elt h1 = F.addf(
+              h[1][0], F.addf(F.mulf(r0, h[1][1]), F.mulf(r0sq, h[1][2])));
+          F.add(s.h2, F.mulf(v, h1));
+        }
+      } else {
+        if (!round1_base(r, l, r_one, W, rd, eqx, h, F)) {
+          round1_full(r, l, rd, eqx, entry, h, F);
+        }
+        for (size_t k = 0; k < 2; ++k) {
+          const Elt hk = F.addf(
+              h[k][0], F.addf(F.mulf(r0, h[k][1]), F.mulf(r0sq, h[k][2])));
+          F.add(k == 0 ? s.ht : s.h2, F.mulf(v, hk));
+        }
       }
       const corner_t c = 2 * rd.nfull;
       if (c < rd.n0) {
@@ -1006,22 +1299,40 @@ class ProverLayers {
 
   // round1() for bit wires R and L in characteristic two: the coefficients
   // are bits (AND for products, XOR for sums), computed for the 16 pairs of
-  // a word at once; E[p] adds into one of 64 classes of the six bits, and
-  // H[k][j] is the sum of the classes with bit 3 k + j. False (nothing
-  // done) otherwise.
-  static bool round1_bits(corner_t r, corner_t l, const PackedLayer& W,
-                          const Round& rd, const std::vector<Elt>& eqx,
-                          Elt h[2][3], const Field& F) {
+  // a word at once. When R_ONE is true (wire R is all-1 on pure pairs), only
+  // c0 and c1 are nonzero (4 classes, H[1] == 0). False otherwise.
+  static bool round1_bits(corner_t r, corner_t l, bool r_one,
+                          const PackedLayer& W, const Round& rd,
+                          const std::vector<Elt>& eqx, Elt h[2][3],
+                          const Field& F) {
     if constexpr (!Field::kCharacteristicTwo) {
       return false;
     } else {
       const uint64_t* br = W.bits(r);
       const uint64_t* bl = W.bits(l);
       if (br == nullptr || bl == nullptr) return false;
+      constexpr uint64_t kM = 0x1111111111111111u;
+      if (r_one) {
+        Elt cls[4] = {F.zero(), F.zero(), F.zero(), F.zero()};
+        for (corner_t p0 = 0; p0 < rd.nfull; p0 += 16) {
+          const uint64_t x = bl[p0 / 16];
+          const uint64_t b0 = x & kM, b1 = (x >> 1) & kM, b2 = (x >> 2) & kM,
+                         b3 = (x >> 3) & kM;
+          const uint64_t c0 = rd.t == 0 ? b0 : b2;
+          const uint64_t c1 = rd.t == 0 ? (b0 ^ b1) : (b2 ^ b3);
+          const uint64_t lo = c0 | (c1 << 1);
+          const corner_t np = std::min<corner_t>(16, rd.nfull - p0);
+          for (corner_t q = 0; q < np; ++q) {
+            F.add(cls[(lo >> (4 * q)) & 3], eqx[p0 + q]);
+          }
+        }
+        F.add(h[0][0], F.addf(cls[1], cls[3]));
+        F.add(h[0][1], F.addf(cls[2], cls[3]));
+        return true;
+      }
       // Bit 4q of a plane is the value at pair q of a word (copies 4q to
       // 4q + 3, bits b0 to b3): A = a(2p + T), D = d(2p + T), and the
       // differences DA = a(2p + 1) - a(2p), DD = d(2p + 1) - d(2p).
-      constexpr uint64_t kM = 0x1111111111111111u;
       struct Planes {
         uint64_t a, d, da, dd;
       };
@@ -1047,23 +1358,324 @@ class ProverLayers {
           F.add(cls[k], eqx[p0 + q]);
         }
       }
-      for (size_t k = 0; k < 64; ++k) {
-        for (size_t j = 0; j < 6; ++j) {
-          if ((k >> j) & 1) F.add(h[j / 3][j % 3], cls[k]);
-        }
-      }
+      fold64(cls, h[0][0], h[0][1], h[0][2], h[1][0], h[1][1], h[1][2], F);
       return true;
     }
+  }
+
+  // The third copy round in characteristic two (logc >= 3), directly from the
+  // packed input W and challenges (R0, R1). Each pure pair covers 8 copies
+  // (1 byte of the bit vector), with 1-bit monomial coefficients in
+  // {1, R0, R0^2} x {1, R1, R1^2} accumulated without field multiplications.
+  template <class Crypto>
+  void round2(Proof<Field>* pr, const Proof<Field>* pad,
+              TranscriptSumcheck<Field, Crypto>& ts, bindings& bnd, size_t ly,
+              corner_t nc, Eqs<Field>* EQ, HQuad<Field>* EQUAD,
+              const PackedLayer& W, const Elt& r0, const Elt& r1,
+              std::vector<Elt>& eqx, Elt& claim, const Field& F) {
+    static_assert(Field::kCharacteristicTwo,
+                  "round2 packed path requires characteristic two");
+    const Round rd = begin_round(*EQ, 2, nc, bnd.q[2], eqx, F);
+    const corner_t n0 = W.n0();
+    const Elt zero = F.zero(), one = F.one();
+    const Elt s0 = F.subf(one, r0), s1 = F.subf(one, r1);
+    const Elt L[4] = {F.mulf(s0, s1), F.mulf(r0, s1), F.mulf(s0, r1),
+                      F.mulf(r0, r1)};
+    Elt table16[16];
+    table16[0] = zero;
+    for (size_t bit = 0; bit < 4; ++bit) {
+      const size_t step = size_t(1) << bit;
+      for (size_t k = 0; k < step; ++k) {
+        table16[k + step] = F.addf(table16[k], L[bit]);
+      }
+    }
+    const Elt r0sq = F.mulf(r0, r0), r1sq = F.mulf(r1, r1);
+    const Elt M[9] = {one,
+                      r0,
+                      r0sq,
+                      r1,
+                      F.mulf(r0, r1),
+                      F.mulf(r0sq, r1),
+                      r1sq,
+                      F.mulf(r0, r1sq),
+                      F.mulf(r0sq, r1sq)};
+    const bool w0_ones = is_all_ones_bits(W, 0, 8 * rd.nfull);
+
+    auto entry = [&](corner_t i, corner_t e) {
+      if (4 * e >= n0) return zero;
+      if (const uint64_t* b = W.bits(i)) {
+        return table16[(b[e / 16] >> (4 * (e % 16))) & 15];
+      }
+      if constexpr (HasBaseAcc<Field>::value) {
+        if (const auto* sb = W.base(i)) {
+          auto acc = F.base_acc();
+          for (size_t j = 0; j < 4 && 4 * e + j < n0; ++j) {
+            F.mac_base(acc, L[j], sb[4 * e + j]);
+          }
+          return F.reduce_base(acc);
+        }
+      }
+      const auto f = W.full(i);
+      Elt acc = zero;
+      for (size_t j = 0; j < 4 && 4 * e + j < n0; ++j) {
+        F.add(acc, F.mulf(L[j], f[4 * e + j]));
+      }
+      return acc;
+    };
+
+    Sums s{zero, zero, zero, zero, zero};
+    for (index_t i = 0; i < EQUAD->n_; ++i) {
+      const corner_t r(EQUAD->hc_[i].h[0]);
+      const corner_t l(EQUAD->hc_[i].h[1]);
+      const Elt& v = EQUAD->vc_[i].v;
+      const uint64_t* br = W.bits(r);
+      const uint64_t* bl = W.bits(l);
+      if (br != nullptr && bl != nullptr) {
+        constexpr uint64_t kM = 0x0101010101010101u;
+        if (r == 0 && w0_ones) {
+          Elt h0[4] = {zero, zero, zero, zero};
+          if (rd.nfull >= 16) {
+            Elt cls[16];
+            for (Elt& x : cls) x = zero;
+            for (corner_t p0 = 0; p0 < rd.nfull; p0 += 8) {
+              const uint64_t x = bl[p0 / 8] >> (rd.t == 0 ? 0 : 4);
+              const uint64_t b0 = x & kM, b1 = (x >> 1) & kM,
+                             b2 = (x >> 2) & kM, b3 = (x >> 3) & kM;
+              const uint64_t w = b0 | ((b0 ^ b1) << 1) | ((b0 ^ b2) << 2) |
+                                 ((b0 ^ b1 ^ b2 ^ b3) << 3);
+              const corner_t np = std::min<corner_t>(8, rd.nfull - p0);
+              for (corner_t q = 0; q < np; ++q) {
+                F.add(cls[(w >> (8 * q)) & 15], eqx[p0 + q]);
+              }
+            }
+            fold16(cls, h0[0], h0[1], h0[2], h0[3], F);
+          } else {
+            for (corner_t p0 = 0; p0 < rd.nfull; p0 += 8) {
+              const uint64_t x = bl[p0 / 8] >> (rd.t == 0 ? 0 : 4);
+              const uint64_t b0 = x & kM, b1 = (x >> 1) & kM,
+                             b2 = (x >> 2) & kM, b3 = (x >> 3) & kM;
+              const uint64_t w = b0 | ((b0 ^ b1) << 1) | ((b0 ^ b2) << 2) |
+                                 ((b0 ^ b1 ^ b2 ^ b3) << 3);
+              const corner_t np = std::min<corner_t>(8, rd.nfull - p0);
+              for (corner_t q = 0; q < np; ++q) {
+                const size_t k = (w >> (8 * q)) & 15;
+                for (size_t j = 0; j < 4; ++j) {
+                  if ((k >> j) & 1) F.add(h0[j], eqx[p0 + q]);
+                }
+              }
+            }
+          }
+          auto acc = Mac::zero(F);
+          Mac::mac(acc, r0, h0[1], F);
+          Mac::mac(acc, r1, h0[2], F);
+          Mac::mac(acc, M[4], h0[3], F);
+          const Elt ht = F.addf(h0[0], Mac::reduce(acc, F));
+          F.add(s.ht, F.mulf(v, ht));
+        } else {
+          struct Planes {
+            uint64_t t00, t10, t01, t11, d00, d10, d01, d11;
+          };
+          auto planes = [&](uint64_t x) {
+            const uint64_t b0 = x & kM, b1 = (x >> 1) & kM, b2 = (x >> 2) & kM,
+                           b3 = (x >> 3) & kM, b4 = (x >> 4) & kM,
+                           b5 = (x >> 5) & kM, b6 = (x >> 6) & kM,
+                           b7 = (x >> 7) & kM;
+            const uint64_t a00 = b0, a10 = b0 ^ b1, a01 = b0 ^ b2,
+                           a11 = a10 ^ b2 ^ b3;
+            const uint64_t c00 = b4, c10 = b4 ^ b5, c01 = b4 ^ b6,
+                           c11 = c10 ^ b6 ^ b7;
+            return Planes{rd.t == 0 ? a00 : c00, rd.t == 0 ? a10 : c10,
+                          rd.t == 0 ? a01 : c01, rd.t == 0 ? a11 : c11,
+                          a00 ^ c00,             a10 ^ c10,
+                          a01 ^ c01,             a11 ^ c11};
+          };
+          Elt h[2][9];
+          for (size_t k = 0; k < 2; ++k) {
+            for (size_t j = 0; j < 9; ++j) h[k][j] = zero;
+          }
+          if (rd.nfull >= 64) {
+            Elt cls0[64], cls1[64], cls2[64];
+            for (size_t k = 0; k < 64; ++k) {
+              cls0[k] = zero;
+              cls1[k] = zero;
+              cls2[k] = zero;
+            }
+            for (corner_t p0 = 0; p0 < rd.nfull; p0 += 8) {
+              const Planes x = planes(br[p0 / 8]), y = planes(bl[p0 / 8]);
+              const uint64_t m0 = x.t00 & y.t00;
+              const uint64_t m1 = (x.t00 & y.t10) ^ (x.t10 & y.t00);
+              const uint64_t m2 = x.t10 & y.t10;
+              const uint64_t m3 = (x.t00 & y.t01) ^ (x.t01 & y.t00);
+              const uint64_t m4 = (x.t00 & y.t11) ^ (x.t11 & y.t00) ^
+                                  (x.t10 & y.t01) ^ (x.t01 & y.t10);
+              const uint64_t m5 = (x.t10 & y.t11) ^ (x.t11 & y.t10);
+              const uint64_t m6 = x.t01 & y.t01;
+              const uint64_t m7 = (x.t01 & y.t11) ^ (x.t11 & y.t01);
+              const uint64_t m8 = x.t11 & y.t11;
+
+              const uint64_t g0 = x.d00 & y.d00;
+              const uint64_t g1 = (x.d00 & y.d10) ^ (x.d10 & y.d00);
+              const uint64_t g2 = x.d10 & y.d10;
+              const uint64_t g3 = (x.d00 & y.d01) ^ (x.d01 & y.d00);
+              const uint64_t g4 = (x.d00 & y.d11) ^ (x.d11 & y.d00) ^
+                                  (x.d10 & y.d01) ^ (x.d01 & y.d10);
+              const uint64_t g5 = (x.d10 & y.d11) ^ (x.d11 & y.d10);
+              const uint64_t g6 = x.d01 & y.d01;
+              const uint64_t g7 = (x.d01 & y.d11) ^ (x.d11 & y.d01);
+              const uint64_t g8 = x.d11 & y.d11;
+
+              const uint64_t w0 = m0 | (m1 << 1) | (m2 << 2) | (m3 << 3) |
+                                  (m4 << 4) | (m5 << 5);
+              const uint64_t w1 = g0 | (g1 << 1) | (g2 << 2) | (g3 << 3) |
+                                  (g4 << 4) | (g5 << 5);
+              const uint64_t w2 = m6 | (m7 << 1) | (m8 << 2) | (g6 << 3) |
+                                  (g7 << 4) | (g8 << 5);
+              const corner_t np = std::min<corner_t>(8, rd.nfull - p0);
+              for (corner_t q = 0; q < np; ++q) {
+                const Elt& eqp = eqx[p0 + q];
+                const unsigned sh = static_cast<unsigned>(8 * q);
+                F.add(cls0[(w0 >> sh) & 63], eqp);
+                F.add(cls1[(w1 >> sh) & 63], eqp);
+                F.add(cls2[(w2 >> sh) & 63], eqp);
+              }
+            }
+            fold64(cls0, h[0][0], h[0][1], h[0][2], h[0][3], h[0][4], h[0][5],
+                   F);
+            fold64(cls1, h[1][0], h[1][1], h[1][2], h[1][3], h[1][4], h[1][5],
+                   F);
+            fold64(cls2, h[0][6], h[0][7], h[0][8], h[1][6], h[1][7], h[1][8],
+                   F);
+          } else {
+            for (corner_t p0 = 0; p0 < rd.nfull; p0 += 8) {
+              const Planes x = planes(br[p0 / 8]), y = planes(bl[p0 / 8]);
+              const uint64_t m[9] = {
+                  x.t00 & y.t00,
+                  (x.t00 & y.t10) ^ (x.t10 & y.t00),
+                  x.t10 & y.t10,
+                  (x.t00 & y.t01) ^ (x.t01 & y.t00),
+                  (x.t00 & y.t11) ^ (x.t11 & y.t00) ^ (x.t10 & y.t01) ^
+                      (x.t01 & y.t10),
+                  (x.t10 & y.t11) ^ (x.t11 & y.t10),
+                  x.t01 & y.t01,
+                  (x.t01 & y.t11) ^ (x.t11 & y.t01),
+                  x.t11 & y.t11};
+              const uint64_t g[9] = {
+                  x.d00 & y.d00,
+                  (x.d00 & y.d10) ^ (x.d10 & y.d00),
+                  x.d10 & y.d10,
+                  (x.d00 & y.d01) ^ (x.d01 & y.d00),
+                  (x.d00 & y.d11) ^ (x.d11 & y.d00) ^ (x.d10 & y.d01) ^
+                      (x.d01 & y.d10),
+                  (x.d10 & y.d11) ^ (x.d11 & y.d10),
+                  x.d01 & y.d01,
+                  (x.d01 & y.d11) ^ (x.d11 & y.d01),
+                  x.d11 & y.d11};
+              const corner_t np = std::min<corner_t>(8, rd.nfull - p0);
+              for (corner_t q = 0; q < np; ++q) {
+                const Elt& eqp = eqx[p0 + q];
+                const unsigned sh = static_cast<unsigned>(8 * q);
+                for (size_t j = 0; j < 9; ++j) {
+                  if ((m[j] >> sh) & 1) F.add(h[0][j], eqp);
+                  if ((g[j] >> sh) & 1) F.add(h[1][j], eqp);
+                }
+              }
+            }
+          }
+          for (size_t k = 0; k < 2; ++k) {
+            auto acc = Mac::zero(F);
+            for (size_t j = 1; j < 9; ++j) Mac::mac(acc, M[j], h[k][j], F);
+            const Elt hk = F.addf(h[k][0], Mac::reduce(acc, F));
+            F.add(k == 0 ? s.ht : s.h2, F.mulf(v, hk));
+          }
+        }
+      } else {
+        bool handled = false;
+        if constexpr (HasBaseAcc<Field>::value) {
+          const auto* sr = W.base(r);
+          const auto* sl = W.base(l);
+          if (r == 0 && w0_ones && sl != nullptr) {
+            // Wire 0 is constant 1 on pure pairs: h2 == 0, and
+            // ht = sum_{j=0..3} L[j] * sum_p eqx[p] * sl[8p + 4*t + j].
+            const auto z = F.base_acc();
+            typename Field::BaseAcc acc[4] = {z, z, z, z};
+            const corner_t off = 4 * rd.t;
+            for (corner_t p = 0; p < rd.nfull; ++p) {
+              const Elt& eqp = eqx[p];
+              const auto* srow = sl + 8 * p + off;
+              F.mac_base(acc[0], eqp, srow[0]);
+              F.mac_base(acc[1], eqp, srow[1]);
+              F.mac_base(acc[2], eqp, srow[2]);
+              F.mac_base(acc[3], eqp, srow[3]);
+            }
+            auto m = Mac::zero(F);
+            for (size_t j = 0; j < 4; ++j) {
+              Mac::mac(m, L[j], F.reduce_base(acc[j]), F);
+            }
+            F.add(s.ht, F.mulf(v, Mac::reduce(m, F)));
+            handled = true;
+          } else if (r == l && sr != nullptr) {
+            // Squaring in characteristic 2: (sum L[j] s[j])^2 = sum L[j]^2 s[j]^2.
+            const auto& B = F.base_field();
+            const auto z = F.base_acc();
+            typename Field::BaseAcc at[4] = {z, z, z, z};
+            typename Field::BaseAcc a2[4] = {z, z, z, z};
+            const corner_t off = 4 * rd.t;
+            for (corner_t p = 0; p < rd.nfull; ++p) {
+              const Elt& eqp = eqx[p];
+              const auto* s0 = sr + 8 * p;
+              const auto* s1 = s0 + 4;
+              const auto* st_src = s0 + off;
+              for (size_t j = 0; j < 4; ++j) {
+                F.mac_base(at[j], eqp, B.mulf(st_src[j], st_src[j]));
+                const auto d = B.addf(s0[j], s1[j]);
+                F.mac_base(a2[j], eqp, B.mulf(d, d));
+              }
+            }
+            auto mt = Mac::zero(F), m2 = Mac::zero(F);
+            for (size_t j = 0; j < 4; ++j) {
+              const Elt Lsq = F.mulf(L[j], L[j]);
+              Mac::mac(mt, Lsq, F.reduce_base(at[j]), F);
+              Mac::mac(m2, Lsq, F.reduce_base(a2[j]), F);
+            }
+            F.add(s.ht, F.mulf(v, Mac::reduce(mt, F)));
+            F.add(s.h2, F.mulf(v, Mac::reduce(m2, F)));
+            handled = true;
+          }
+        }
+        if (!handled) {
+          auto st = Mac::zero(F), s2 = Mac::zero(F);
+          for (corner_t p = 0; p < rd.nfull; ++p) {
+            const Elt x0 = entry(r, 2 * p), x1 = entry(r, 2 * p + 1);
+            const Elt y0 = entry(l, 2 * p), y1 = entry(l, 2 * p + 1);
+            Mac::mac(st, eqx[p],
+                     F.mulf(rd.t == 0 ? x0 : x1, rd.t == 0 ? y0 : y1), F);
+            Mac::mac(s2, eqx[p], F.mulf(F.subf(x1, x0), F.subf(y1, y0)), F);
+          }
+          F.add(s.ht, F.mulf(v, Mac::reduce(st, F)));
+          F.add(s.h2, F.mulf(v, Mac::reduce(s2, F)));
+        }
+      }
+      const corner_t c = 2 * rd.nfull;
+      if (c < rd.n0) {
+        last_pair(rd, entry(r, c), entry(r, c + 1), entry(l, c),
+                  entry(l, c + 1), v, s, F);
+      }
+    }
+    const Elt rnd = end_round(pr, pad, ts, ly, 2, rd, s, claim, F);
+    bnd.q[2] = rnd;
+    EQ->bind(rnd, F);
   }
 
   // round1() for bit or base-coordinate wires R and L in odd
   // characteristic: the coefficients are products in the base field, and
   // E[p] times them is summed before its reduction (MacOf). False (nothing
   // done) otherwise.
-  static bool round1_base(corner_t r, corner_t l, const PackedLayer& W,
-                          const Round& rd, const std::vector<Elt>& eqx,
-                          Elt h[2][3], const Field& F) {
-    if constexpr (!Coords::kOn || Field::kCharacteristicTwo) {
+  static bool round1_base(corner_t r, corner_t l, bool r_one,
+                          const PackedLayer& W, const Round& rd,
+                          const std::vector<Elt>& eqx, Elt h[2][3],
+                          const Field& F) {
+    if constexpr (!Coords::kOn ||
+                  (Field::kCharacteristicTwo && !HasBaseAcc<Field>::value)) {
       return false;
     } else {
       using Scalar = typename Coords::Scalar;
@@ -1074,6 +1686,21 @@ class ProverLayers {
       const Scalar* sr = W.base(r);
       const Scalar* sl = W.base(l);
       const Scalar value[2] = {B.zero(), B.one()};
+      if constexpr (HasBaseAcc<Field>::value) {
+        if (r_one && sl != nullptr) {
+          // Wire R is constant 1: h[0][2] == 0 and h[1][*] == 0.
+          auto a0 = F.base_acc(), a1 = F.base_acc();
+          const corner_t off = 2 * rd.t;
+          for (corner_t p = 0; p < rd.nfull; ++p) {
+            const Scalar w0 = sl[4 * p + off], w1 = sl[4 * p + off + 1];
+            F.mac_base(a0, eqx[p], w0);
+            F.mac_base(a1, eqx[p], B.subf(w1, w0));
+          }
+          h[0][0] = F.reduce_base(a0);
+          h[0][1] = F.reduce_base(a1);
+          return true;
+        }
+      }
       // a, d at entry 2p + T, and the differences da, dd.
       struct Coef {
         Scalar a, d, da, dd;
@@ -1088,21 +1715,40 @@ class ProverLayers {
         return Coef{rd.t == 0 ? w[0] : w[2], rd.t == 0 ? d0 : d1,
                     B.subf(w[2], w[0]), B.subf(d1, d0)};
       };
-      const auto z = Mac::zero(F);
-      typename Mac::Acc a[2][3] = {{z, z, z}, {z, z, z}};
-      for (corner_t p = 0; p < rd.nfull; ++p) {
-        const Coef x = coef(br, sr, 4 * p), y = coef(bl, sl, 4 * p);
-        Mac::mac(a[0][0], eqx[p], B.mulf(x.a, y.a), F);
-        Mac::mac(a[0][1], eqx[p], B.addf(B.mulf(x.a, y.d), B.mulf(x.d, y.a)),
-                 F);
-        Mac::mac(a[0][2], eqx[p], B.mulf(x.d, y.d), F);
-        Mac::mac(a[1][0], eqx[p], B.mulf(x.da, y.da), F);
-        Mac::mac(a[1][1], eqx[p],
-                 B.addf(B.mulf(x.da, y.dd), B.mulf(x.dd, y.da)), F);
-        Mac::mac(a[1][2], eqx[p], B.mulf(x.dd, y.dd), F);
-      }
-      for (size_t k = 0; k < 2; ++k) {
-        for (size_t j = 0; j < 3; ++j) h[k][j] = Mac::reduce(a[k][j], F);
+      if constexpr (HasBaseAcc<Field>::value) {
+        const auto z = F.base_acc();
+        typename Field::BaseAcc a[2][3] = {{z, z, z}, {z, z, z}};
+        for (corner_t p = 0; p < rd.nfull; ++p) {
+          const Coef x = coef(br, sr, 4 * p), y = coef(bl, sl, 4 * p);
+          F.mac_base(a[0][0], eqx[p], B.mulf(x.a, y.a));
+          F.mac_base(a[0][1], eqx[p],
+                     B.addf(B.mulf(x.a, y.d), B.mulf(x.d, y.a)));
+          F.mac_base(a[0][2], eqx[p], B.mulf(x.d, y.d));
+          F.mac_base(a[1][0], eqx[p], B.mulf(x.da, y.da));
+          F.mac_base(a[1][1], eqx[p],
+                     B.addf(B.mulf(x.da, y.dd), B.mulf(x.dd, y.da)));
+          F.mac_base(a[1][2], eqx[p], B.mulf(x.dd, y.dd));
+        }
+        for (size_t k = 0; k < 2; ++k) {
+          for (size_t j = 0; j < 3; ++j) h[k][j] = F.reduce_base(a[k][j]);
+        }
+      } else {
+        const auto z = Mac::zero(F);
+        typename Mac::Acc a[2][3] = {{z, z, z}, {z, z, z}};
+        for (corner_t p = 0; p < rd.nfull; ++p) {
+          const Coef x = coef(br, sr, 4 * p), y = coef(bl, sl, 4 * p);
+          Mac::mac(a[0][0], eqx[p], B.mulf(x.a, y.a), F);
+          Mac::mac(a[0][1], eqx[p],
+                   B.addf(B.mulf(x.a, y.d), B.mulf(x.d, y.a)), F);
+          Mac::mac(a[0][2], eqx[p], B.mulf(x.d, y.d), F);
+          Mac::mac(a[1][0], eqx[p], B.mulf(x.da, y.da), F);
+          Mac::mac(a[1][1], eqx[p],
+                   B.addf(B.mulf(x.da, y.dd), B.mulf(x.dd, y.da)), F);
+          Mac::mac(a[1][2], eqx[p], B.mulf(x.dd, y.dd), F);
+        }
+        for (size_t k = 0; k < 2; ++k) {
+          for (size_t j = 0; j < 3; ++j) h[k][j] = Mac::reduce(a[k][j], F);
+        }
       }
       return true;
     }
@@ -1126,30 +1772,31 @@ class ProverLayers {
     h[1][0] = Mac::reduce(s2, F);
   }
 
-  // Binds the first two copy variables of W into WORK (not upstream):
-  // WORK[w, k] = sum_i L_i W[w, 4k + i], with L = ((1 - R0)(1 - R1),
-  // R0 (1 - R1), (1 - R0) R1, R0 R1) and W zero past the last copy: the
-  // values of two binds. A bit wire reads a table of the 16 values of its
-  // four bits.
+  // Binds the first two copy variables of W into WORK (not upstream), storing
+  // only the NUSED wires referenced by EQUAD (indexed by WIRE_SLOT).
   static void bind2(const PackedLayer& W, const Elt& r0, const Elt& r1,
+                    const std::vector<corner_t>& wire_slot, corner_t nused,
                     Dense<Field>* work, const Field& F) {
     const corner_t n0 = W.n0(), nq = (n0 + 3) / 4;
-    check(work->v_.size() >= nq * W.n1(), "work buffer too small");
+    check(work->v_.size() >= nq * nused, "work buffer too small");
     work->n0_ = nq;
-    work->n1_ = W.n1();
+    work->n1_ = nused;
     const Elt one = F.one();
     const Elt s0 = F.subf(one, r0), s1 = F.subf(one, r1);
     const Elt L[4] = {F.mulf(s0, s1), F.mulf(r0, s1), F.mulf(s0, r1),
                       F.mulf(r0, r1)};
     Elt table[16];
-    for (size_t k = 0; k < 16; ++k) {
-      table[k] = F.zero();
-      for (size_t i = 0; i < 4; ++i) {
-        if ((k >> i) & 1) F.add(table[k], L[i]);
+    table[0] = F.zero();
+    for (size_t bit = 0; bit < 4; ++bit) {
+      const size_t step = size_t(1) << bit;
+      for (size_t k = 0; k < step; ++k) {
+        table[k + step] = F.addf(table[k], L[bit]);
       }
     }
     for (corner_t i = 0; i < W.n1(); ++i) {
-      Elt* x = &work->v_[nq * i];
+      const corner_t slot = wire_slot[i];
+      if (slot == kUnusedWire) continue;
+      Elt* x = &work->v_[nq * slot];
       if (const uint64_t* b = W.bits(i)) {
         for (corner_t k = 0; k < nq; ++k) {
           const corner_t c = 4 * k;
@@ -1175,6 +1822,64 @@ class ProverLayers {
         for (size_t j = 0; j < 4 && 4 * k + j < n0; ++j) {
           F.add(x[k], F.mulf(L[j], f[4 * k + j]));
         }
+      }
+    }
+  }
+
+  // Binds the first three copy variables of W into WORK (1/8 of the copies),
+  // storing only the NUSED wires referenced by EQUAD. Each bit wire indexes a
+  // 256-entry table by byte with zero field multiplications.
+  static void bind3(const PackedLayer& W, const Elt& r0, const Elt& r1,
+                    const Elt& r2, const std::vector<corner_t>& wire_slot,
+                    corner_t nused, Dense<Field>* work, const Field& F) {
+    const corner_t n0 = W.n0(), ne = (n0 + 7) / 8;
+    check(work->v_.size() >= ne * nused, "work buffer too small");
+    work->n0_ = ne;
+    work->n1_ = nused;
+    const Elt one = F.one();
+    const Elt s0 = F.subf(one, r0), s1 = F.subf(one, r1), s2 = F.subf(one, r2);
+    const Elt L2[4] = {F.mulf(s0, s1), F.mulf(r0, s1), F.mulf(s0, r1),
+                       F.mulf(r0, r1)};
+    const Elt L[8] = {F.mulf(L2[0], s2), F.mulf(L2[1], s2), F.mulf(L2[2], s2),
+                      F.mulf(L2[3], s2), F.mulf(L2[0], r2), F.mulf(L2[1], r2),
+                      F.mulf(L2[2], r2), F.mulf(L2[3], r2)};
+    Elt table[256];
+    table[0] = F.zero();
+    for (size_t bit = 0; bit < 8; ++bit) {
+      const size_t step = size_t(1) << bit;
+      for (size_t k = 0; k < step; ++k) {
+        table[k + step] = F.addf(table[k], L[bit]);
+      }
+    }
+    for (corner_t i = 0; i < W.n1(); ++i) {
+      const corner_t slot = wire_slot[i];
+      if (slot == kUnusedWire) continue;
+      Elt* x = &work->v_[ne * slot];
+      if (const uint64_t* b = W.bits(i)) {
+        for (corner_t k = 0; k < ne; ++k) {
+          x[k] = table[(b[k / 8] >> (8 * (k % 8))) & 255];
+        }
+        continue;
+      }
+      if constexpr (HasBaseAcc<Field>::value) {
+        if (const auto* sb = W.base(i)) {
+          for (corner_t k = 0; k < ne; ++k) {
+            auto acc = F.base_acc();
+            for (size_t j = 0; j < 8 && 8 * k + j < n0; ++j) {
+              F.mac_base(acc, L[j], sb[8 * k + j]);
+            }
+            x[k] = F.reduce_base(acc);
+          }
+          continue;
+        }
+      }
+      const auto f = W.full(i);
+      for (corner_t k = 0; k < ne; ++k) {
+        auto acc = Mac::zero(F);
+        for (size_t j = 0; j < 8 && 8 * k + j < n0; ++j) {
+          Mac::mac(acc, L[j], f[8 * k + j], F);
+        }
+        x[k] = Mac::reduce(acc, F);
       }
     }
   }
@@ -1205,15 +1910,57 @@ class ProverLayers {
   }
 
   // The pure pairs of the first round (layer_packed) for bit wires R and L:
-  // HT += sum_p E[p] W[r](T) W[l](T) and H2 += sum_p E[p] dW[r] dW[l], by
-  // the 16 classes of the four bits. False (nothing done) if a wire is not
+  // HT += sum_p E[p] W[r](T) W[l](T) and H2 += sum_p E[p] dW[r] dW[l].
+  // In characteristic two, computes 32-pair bitmasks per word and skips zero
+  // masks (including all H2 work when R_ONE is true). False if a wire is not
   // a bit wire.
-  static bool bit_pairs(corner_t r, corner_t l, const PackedLayer& W,
-                        const Round& rd, const std::vector<Elt>& eqx, Elt& ht,
-                        Elt& h2, const Field& F) {
+  static bool bit_pairs(corner_t r, corner_t l, bool r_one,
+                        const PackedLayer& W, const Round& rd,
+                        const std::vector<Elt>& eqx, Elt& ht, Elt& h2,
+                        const Field& F) {
     const uint64_t* br = W.bits(r);
     const uint64_t* bl = W.bits(l);
     if (br == nullptr || bl == nullptr) return false;
+    if constexpr (Field::kCharacteristicTwo) {
+      constexpr uint64_t kEven = 0x5555555555555555u;
+      if (r_one) {
+        for (corner_t p0 = 0; p0 < rd.nfull; p0 += 32) {
+          uint64_t mt = (bl[p0 / 32] >> rd.t) & kEven;
+          const corner_t np = std::min<corner_t>(32, rd.nfull - p0);
+          if (np < 32) mt &= (uint64_t(1) << (2 * np)) - 1;
+          while (mt != 0) {
+            const unsigned b = static_cast<unsigned>(__builtin_ctzll(mt));
+            F.add(ht, eqx[p0 + (b >> 1)]);
+            mt &= mt - 1;
+          }
+        }
+        return true;
+      }
+      Elt cls[4] = {F.zero(), F.zero(), F.zero(), F.zero()};
+      for (corner_t p0 = 0; p0 < rd.nfull; p0 += 32) {
+        const uint64_t wr = br[p0 / 32], wl = bl[p0 / 32];
+        const uint64_t r0 = wr & kEven, r1 = (wr >> 1) & kEven;
+        const uint64_t l0 = wl & kEven, l1 = (wl >> 1) & kEven;
+        uint64_t mt = rd.t == 0 ? (r0 & l0) : (r1 & l1);
+        uint64_t m2 = (r0 ^ r1) & (l0 ^ l1);
+        const corner_t np = std::min<corner_t>(32, rd.nfull - p0);
+        if (np < 32) {
+          const uint64_t keep = (uint64_t(1) << (2 * np)) - 1;
+          mt &= keep;
+          m2 &= keep;
+        }
+        uint64_t active = mt | m2;
+        while (active != 0) {
+          const unsigned b = static_cast<unsigned>(__builtin_ctzll(active));
+          const size_t idx = ((mt >> b) & 1) | (((m2 >> b) & 1) << 1);
+          F.add(cls[idx], eqx[p0 + (b >> 1)]);
+          active &= active - 1;
+        }
+      }
+      F.add(ht, F.addf(cls[1], cls[3]));
+      F.add(h2, F.addf(cls[2], cls[3]));
+      return true;
+    }
     Elt cls[16];
     for (Elt& x : cls) x = F.zero();
     for (corner_t p = 0; p < rd.nfull; ++p) {
@@ -1238,11 +1985,13 @@ class ProverLayers {
   // E[p] times a base element (K base multiplications instead of K^2).
   // False (nothing done) if the field has no base coordinates or a wire is
   // outside its base field.
-  static bool base_pairs(corner_t r, corner_t l, const PackedLayer& W,
-                         const Round& rd, const std::vector<Elt>& eqx,
-                         Elt& ht, Elt& h2, const Field& F) {
+  static bool base_pairs(corner_t r, corner_t l, bool r_one,
+                         const PackedLayer& W, const Round& rd,
+                         const std::vector<Elt>& eqx, Elt& ht, Elt& h2,
+                         const Field& F) {
     using Coords = BaseCoordinates<Field>;
-    if constexpr (!Coords::kOn || Field::kCharacteristicTwo) {
+    if constexpr (!Coords::kOn ||
+                  (Field::kCharacteristicTwo && !HasBaseAcc<Field>::value)) {
       return false;
     } else {
       using Scalar = typename Coords::Scalar;
@@ -1258,18 +2007,41 @@ class ProverLayers {
       auto at = [&](const uint64_t* b, const Scalar* s, corner_t c) {
         return b != nullptr ? value[(b[c / 64] >> (c % 64)) & 1] : s[c];
       };
-      auto st = Mac::zero(F), s2 = Mac::zero(F);
-      for (corner_t p = 0; p < rd.nfull; ++p) {
-        const corner_t c = 2 * p;
-        const Scalar r0 = at(br, sr, c), r1 = at(br, sr, c + 1);
-        const Scalar l0 = at(bl, sl, c), l1 = at(bl, sl, c + 1);
-        const Scalar pt = B.mulf(rd.t == 0 ? r0 : r1, rd.t == 0 ? l0 : l1);
-        const Scalar p2 = B.mulf(B.subf(r1, r0), B.subf(l1, l0));
-        Mac::mac(st, eqx[p], pt, F);
-        Mac::mac(s2, eqx[p], p2, F);
+      if constexpr (HasBaseAcc<Field>::value) {
+        if (r_one && sl != nullptr) {
+          auto st = F.base_acc();
+          for (corner_t p = 0; p < rd.nfull; ++p) {
+            F.mac_base(st, eqx[p], sl[2 * p + rd.t]);
+          }
+          F.add(ht, F.reduce_base(st));
+          return true;
+        }
+        auto st = F.base_acc(), s2 = F.base_acc();
+        for (corner_t p = 0; p < rd.nfull; ++p) {
+          const corner_t c = 2 * p;
+          const Scalar r0 = at(br, sr, c), r1 = at(br, sr, c + 1);
+          const Scalar l0 = at(bl, sl, c), l1 = at(bl, sl, c + 1);
+          const Scalar pt = B.mulf(rd.t == 0 ? r0 : r1, rd.t == 0 ? l0 : l1);
+          const Scalar p2 = B.mulf(B.subf(r1, r0), B.subf(l1, l0));
+          F.mac_base(st, eqx[p], pt);
+          F.mac_base(s2, eqx[p], p2);
+        }
+        F.add(ht, F.reduce_base(st));
+        F.add(h2, F.reduce_base(s2));
+      } else {
+        auto st = Mac::zero(F), s2 = Mac::zero(F);
+        for (corner_t p = 0; p < rd.nfull; ++p) {
+          const corner_t c = 2 * p;
+          const Scalar r0 = at(br, sr, c), r1 = at(br, sr, c + 1);
+          const Scalar l0 = at(bl, sl, c), l1 = at(bl, sl, c + 1);
+          const Scalar pt = B.mulf(rd.t == 0 ? r0 : r1, rd.t == 0 ? l0 : l1);
+          const Scalar p2 = B.mulf(B.subf(r1, r0), B.subf(l1, l0));
+          Mac::mac(st, eqx[p], pt, F);
+          Mac::mac(s2, eqx[p], p2, F);
+        }
+        F.add(ht, Mac::reduce(st, F));
+        F.add(h2, Mac::reduce(s2, F));
       }
-      F.add(ht, Mac::reduce(st, F));
-      F.add(h2, Mac::reduce(s2, F));
       return true;
     }
   }

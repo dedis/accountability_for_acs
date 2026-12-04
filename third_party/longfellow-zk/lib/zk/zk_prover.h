@@ -190,8 +190,14 @@ class ZkProver : public ProverLayers<Field> {
     size_t ci = ZkCommon<Field>::verifier_constraints(
         c_, W, zkp.proof, &aux, a, b, row, tsp, n_witness_, f_);
     LigeroUnitSpan<Field> units;
+    LigeroTermSpan<Field> spans[2] = {{a.data(), a.size(), 0}, {nullptr, 0, 0}};
+    size_t nspans = 1;
     if (extra != nullptr) {
       units = {extra->a.data(), extra->a.size(), ci, nullptr};
+      if (!extra->lin.empty()) {
+        spans[1] = {extra->lin.data(), extra->lin.size(), ci};
+        nspans = 2;
+      }
       ci += extra->b.size();
     }
     log(INFO, "ZK constraints done");
@@ -206,8 +212,7 @@ class ZkProver : public ProverLayers<Field> {
     const LigeroHashT<Crypto> hash_of_A =
         extra != nullptr ? ZkCommon<Field>::template extra_hash<Crypto>(*extra, f_)
                          : LigeroHashT<Crypto>{0xde, 0xad, 0xbe, 0xef};
-    const LigeroTermSpan<Field> span{a.data(), a.size(), 0};
-    lp->prove(zkp.com_proof, tsp, ci, &span, 1, units, hash_of_A, &lqc_[0],
+    lp->prove(zkp.com_proof, tsp, ci, spans, nspans, units, hash_of_A, &lqc_[0],
               rsf_, f_, &row, 1);
 
     log(INFO, "Prover Done: flag");

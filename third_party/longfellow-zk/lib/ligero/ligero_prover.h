@@ -25,7 +25,10 @@
 #include <utility>
 #include <vector>
 
+#include "algebra/base_coordinates.h"
 #include "algebra/blas.h"
+#include "algebra/reed_solomon_componentwise.h"
+#include "gf2k/lch14_gf16.h"
 #include "ligero/ligero_param.h"
 #include "ligero/ligero_transcript.h"
 #include "merkle/merkle_commitment.h"
@@ -96,10 +99,30 @@ class LigeroProver {
 
     layout(W, subfield_boundary, lqc, interpolator, rng, F);
     const auto interp = interpolator.make(p_.block, p_.block_enc);
+    std::unique_ptr<LCH14GF16> rs16;
+    if constexpr (kUseGF16) {
+      if (nsub_rows_ > 0) {
+        rs16 = std::make_unique<LCH14GF16>(
+            p_.block, p_.block_enc, static_cast<uint16_t>(F.subfield_poly()));
+      }
+    }
+    std::vector<uint16_t> row16;
+    if (rs16 != nullptr) row16.resize(p_.block_enc);
+
     if (!low_memory_) {
       // EXTEND([RANDOM[R], WITNESS[W]], BLOCK) of every witness row.
       for (size_t i = 0; i < p_.nwrow; ++i) {
         Elt *row = &wenc_[i * p_.block_enc];
+        if constexpr (kUseGF16) {
+          if (i < nsub_rows_) {
+            witness_input_gf16(i, row16.data(), F);
+            rs16->interpolate(row16.data());
+            for (size_t j = 0; j < p_.block_enc; ++j) {
+              row[j] = F.of_scalar(row16[j]);
+            }
+            continue;
+          }
+        }
         witness_input(i, row, F);
         interp->interpolate(row);
       }
@@ -107,8 +130,11 @@ class LigeroProver {
 
     // Merkle commitment. Leaf j hashes the nonce and column j of the
     // extension (rows in order, as LigeroCommon::column_hash); one hash per
-    // column, fed row by row. The subfield bytes of up to kStage subfield
-    // rows are staged per column and hashed in one update.
+    // column, fed row by row. Subfield rows are staged row-major (sequential
+    // writes, zero power-of-2 stride conflicts) for up to kStage rows (rate-
+    // aligned 68 rows = 136 B for 2-byte subfields), then transposed in
+    // L1-resident tiles of kTile columns and absorbed 2 columns at a time when
+    // HashType supports 2-way batching.
     const size_t ncol = p_.block_enc - p_.dblock;
     const std::vector<NonceType> &nonce = mc_.draw_nonces(rng);
     std::vector<HashType> column(ncol);
@@ -116,22 +142,73 @@ class LigeroProver {
       column[j].Update(nonce[j].bytes, NonceType::kLength);
     }
     constexpr size_t kSub = Field::kSubFieldBytes;
-    constexpr size_t kStage = (256 + kSub - 1) / kSub;
-    std::vector<uint8_t> stage(p_.nsub == 0 ? 0 : ncol * kStage * kSub);
+    constexpr size_t kStage =
+        (kSub <= 136 && 136 % kSub == 0) ? (136 / kSub) : ((256 + kSub - 1) / kSub);
+    constexpr size_t kTile = 64;
+    const size_t row_bytes = ncol * kSub;
+    std::vector<uint8_t> stage(p_.nsub == 0 ? 0 : kStage * row_bytes);
     size_t staged = 0;
     auto flush = [&]() {
-      for (size_t j = 0; j < ncol && staged > 0; ++j) {
-        column[j].Update(&stage[j * kStage * kSub], staged * kSub);
+      if (staged == 0) return;
+      const size_t nbytes = staged * kSub;
+      uint8_t tile[kTile][kStage * kSub];
+      for (size_t j0 = 0; j0 < ncol; j0 += kTile) {
+        const size_t cnt = std::min(kTile, ncol - j0);
+        for (size_t r = 0; r < staged; ++r) {
+          const uint8_t *src = &stage[r * row_bytes + j0 * kSub];
+          for (size_t t = 0; t < cnt; ++t) {
+            std::memcpy(&tile[t][r * kSub], &src[t * kSub], kSub);
+          }
+        }
+        size_t t = 0;
+        if constexpr (HasHashBatch2<HashType>::value) {
+          for (; t + 1 < cnt; t += 2) {
+            HashType::Update2(column[j0 + t], tile[t], column[j0 + t + 1],
+                              tile[t + 1], nbytes);
+          }
+        }
+        for (; t < cnt; ++t) {
+          column[j0 + t].Update(tile[t], nbytes);
+        }
       }
       staged = 0;
     };
     std::vector<Elt> buf(p_.block_enc);
     for (size_t i = 0; i < p_.nrow; ++i) {
+      if constexpr (kUseGF16) {
+        if (is_witness_row(i) && (i - p_.iw) < nsub_rows_ &&
+            (low_memory_ || p_.subfield_row(i))) {
+          const size_t wi = i - p_.iw;
+          if (p_.subfield_row(i)) {
+            witness_input_gf16(wi, row16.data(), F);
+            rs16->interpolate(row16.data());
+            uint8_t *dst = &stage[staged * row_bytes];
+            for (size_t j = 0; j < ncol; ++j) {
+              const uint16_t v = row16[p_.dblock + j];
+              dst[2 * j] = static_cast<uint8_t>(v & 0xffu);
+              dst[2 * j + 1] = static_cast<uint8_t>(v >> 8);
+            }
+            if (++staged == kStage) flush();
+            continue;
+          }
+          // Non-subfield-hashed leaf (p_.nsub == 0) in low_memory_ mode:
+          // still encode via native GF(2^16) FFT, then map to full field bytes.
+          flush();
+          witness_input_gf16(wi, row16.data(), F);
+          rs16->interpolate(row16.data());
+          for (size_t j = 0; j < ncol; ++j) {
+            uint8_t bytes[Field::kBytes];
+            F.to_bytes_field(bytes, F.of_scalar(row16[p_.dblock + j]));
+            column[j].Update(bytes, sizeof(bytes));
+          }
+          continue;
+        }
+      }
       const Elt *row = row_at(i, &buf[0], *interp);
       if (p_.subfield_row(i)) {
+        uint8_t *dst = &stage[staged * row_bytes];
         for (size_t j = 0; j < ncol; ++j) {
-          F.to_bytes_subfield(&stage[(j * kStage + staged) * kSub],
-                              row[p_.dblock + j]);
+          F.to_bytes_subfield(&dst[j * kSub], row[p_.dblock + j]);
         }
         if (++staged == kStage) flush();
         continue;
@@ -145,7 +222,14 @@ class LigeroProver {
     }
     flush();
     std::vector<DigestType> leaves(ncol);
-    for (size_t j = 0; j < ncol; ++j) column[j].DigestData(leaves[j].data);
+    size_t j = 0;
+    if constexpr (HasHashBatch2<HashType>::value) {
+      for (; j + 1 < ncol; j += 2) {
+        HashType::DigestData2(column[j], leaves[j].data, column[j + 1],
+                              leaves[j + 1].data);
+      }
+    }
+    for (; j < ncol; ++j) column[j].DigestData(leaves[j].data);
     commitment.root = mc_.commit_leaves(leaves);
 
     // P -> V
@@ -232,9 +316,44 @@ class LigeroProver {
   }
 
  private:
+  template <class H, class = void>
+  struct HasHashBatch2 : std::false_type {};
+  template <class H>
+  struct HasHashBatch2<H, std::void_t<decltype(H::kHasBatch2)>>
+      : std::bool_constant<H::kHasBatch2> {};
+
+  template <class Fld, class = void>
+  struct HasSubfieldPoly : std::false_type {};
+  template <class Fld>
+  struct HasSubfieldPoly<
+      Fld, std::void_t<decltype(std::declval<const Fld &>().subfield_poly()),
+                       decltype(std::declval<const Fld &>().to_scalar_subfield(
+                           std::declval<const typename Fld::Elt &>()))>>
+      : std::bool_constant<Fld::kCharacteristicTwo &&
+                           Fld::kSubFieldBits == 16> {};
+
   using Interpolator =
       typename std::remove_reference<decltype(*std::declval<
           const InterpolatorFactory &>().make(0, 0))>::type;
+
+  static constexpr bool kUseGF16 =
+      HasSubfieldPoly<Field>::value && IsLCH14Interpolator<Interpolator>::value;
+
+  void witness_input_gf16(size_t i, uint16_t out[/*block*/],
+                          const Field &F) const {
+    std::copy(&wrand_sub_[i * p_.r], &wrand_sub_[i * p_.r] + p_.r, out);
+    if (full_index_[i] == kBits) {
+      const uint64_t *b = &wbits_[i * words_];
+      for (size_t j = 0; j < p_.w; ++j) {
+        out[p_.r + j] = static_cast<uint16_t>((b[j / 64] >> (j % 64)) & 1u);
+      }
+    } else {
+      const Elt *x = &wfull_[full_index_[i] * p_.w];
+      for (size_t j = 0; j < p_.w; ++j) {
+        out[p_.r + j] = static_cast<uint16_t>(F.to_scalar_subfield(x[j]));
+      }
+    }
+  }
 
   bool is_witness_row(size_t i) const { return i >= p_.iw && i < p_.iq; }
 
@@ -379,7 +498,25 @@ class LigeroProver {
     wfull_.resize(nfull * p_.w);
 
     const size_t nsub_rows = std::min(p_.nwrow, subfield_boundary / p_.w);
-    if constexpr (Field::kCharacteristicTwo) {
+    nsub_rows_ = nsub_rows;
+    if constexpr (kUseGF16) {
+      wrand_sub_.resize(nsub_rows * p_.r);
+      if (nsub_rows > 0 && p_.r > 0) {
+        const size_t n = nsub_rows * p_.r;
+        std::vector<uint8_t> buf(n * 2);
+        rng.bytes(buf.data(), buf.size());
+        for (size_t j = 0; j < n; ++j) {
+          const uint16_t u = static_cast<uint16_t>(
+              buf[2 * j] | (uint16_t(buf[2 * j + 1]) << 8));
+          wrand_sub_[j] = u;
+          wrand_[j] = F.of_scalar(u);
+        }
+      }
+      if (p_.nwrow > nsub_rows && p_.r > 0) {
+        random_row(&wrand_[nsub_rows * p_.r], (p_.nwrow - nsub_rows) * p_.r,
+                   rng, F);
+      }
+    } else if constexpr (Field::kCharacteristicTwo) {
       // Batch all subfield witness blinding draws into one rng.bytes() call.
       if (nsub_rows > 0 && p_.r > 0) {
         random_subfield_row(wrand_.data(), nsub_rows * p_.r, rng, F);
@@ -463,15 +600,45 @@ class LigeroProver {
 
     // all witness and quadratic rows with coefficient u_ldt[]; the first
     // BLOCK elements of a witness row are its input.
-    std::vector<Elt> input(p_.block);
+    const Elt zero = F.zero();
+    std::vector<typename BaseAccType<Field>::type> r_acc;
+    if constexpr (HasBaseAcc<Field>::value) {
+      r_acc.assign(p_.r, F.base_acc());
+    }
     for (size_t i = 0; i < p_.nwqrow; ++i) {
-      const Elt *row = &input[0];
       if (is_witness_row(i + p_.iw)) {
-        witness_input(i, &input[0], F);
+        const Elt &u = u_ldt[i];
+        const Elt *wr = &wrand_[i * p_.r];
+        if constexpr (HasBaseAcc<Field>::value) {
+          if (i < nsub_rows_) {
+            for (size_t j = 0; j < p_.r; ++j) {
+              F.mac_base(r_acc[j], u, wr[j].e[0]);
+            }
+          } else {
+            Blas<Field>::axpy(p_.r, y, 1, u, wr, 1, F);
+          }
+        } else {
+          Blas<Field>::axpy(p_.r, y, 1, u, wr, 1, F);
+        }
+        if (full_index_[i] == kBits) {
+          const uint64_t *b = &wbits_[i * words_];
+          const Elt add[2] = {zero, u};
+          for (size_t j = 0; j < p_.w; ++j) {
+            F.add(y[p_.r + j], add[(b[j / 64] >> (j % 64)) & 1]);
+          }
+        } else {
+          const Elt *x = &wfull_[full_index_[i] * p_.w];
+          Blas<Field>::axpy(p_.w, y + p_.r, 1, u, x, 1, F);
+        }
       } else {
-        row = special_row(i + p_.iw);
+        Blas<Field>::axpy(p_.block, y, 1, u_ldt[i], special_row(i + p_.iw), 1,
+                          F);
       }
-      Blas<Field>::axpy(p_.block, y, 1, u_ldt[i], row, 1, F);
+    }
+    if constexpr (HasBaseAcc<Field>::value) {
+      for (size_t j = 0; j < p_.r; ++j) {
+        F.add(y[j], F.reduce_base(r_acc[j]));
+      }
     }
   }
 
@@ -482,15 +649,93 @@ class LigeroProver {
     // IDOT blinding row with coefficient 1
     Blas<Field>::copy(p_.dblock, y, 1, special_row(p_.idot), 1);
 
+    const Elt zero = F.zero();
     std::vector<Elt> Aext(p_.dblock);
     std::vector<Elt> buf(p_.dblock);
+    const size_t tail = p_.dblock - p_.block;
+    std::vector<typename BaseAccType<Field>::type> tail_acc;
+    if constexpr (HasBaseAcc<Field>::value) {
+      tail_acc.assign(tail, F.base_acc());
+    }
+    std::unique_ptr<LCH14GF16> rs16;
+    std::vector<uint16_t> row16;
+    if constexpr (kUseGF16) {
+      if (low_memory_ && nsub_rows_ > 0) {
+        rs16 = std::make_unique<LCH14GF16>(
+            p_.block, p_.dblock, static_cast<uint16_t>(F.subfield_poly()));
+        row16.resize(p_.dblock);
+      }
+    }
     for (size_t i = 0; i < p_.nwqrow; ++i) {
       LigeroCommon<Field>::layout_row(&Aext[0], p_, i, rows, F);
       interpA->interpolate(&Aext[0]);
 
       // Accumulate y += A \otimes W, with the witness row encoded to DBLOCK.
+      // Aext[0..r) is always zero (layout_row clears it), so start at p_.r.
+      if constexpr (kUseGF16) {
+        if (low_memory_ && is_witness_row(i + p_.iw) && i < nsub_rows_) {
+          witness_input_gf16(i, row16.data(), F);
+          rs16->interpolate(row16.data());
+          if (full_index_[i] == kBits) {
+            const uint64_t *b = &wbits_[i * words_];
+            for (size_t j = 0; j < p_.w; ++j) {
+              const Elt pick[2] = {zero, Aext[p_.r + j]};
+              F.add(y[p_.r + j], pick[(b[j / 64] >> (j % 64)) & 1]);
+            }
+          } else {
+            const Elt *wf = &wfull_[full_index_[i] * p_.w];
+            Blas<Field>::vaxpy(p_.w, &y[p_.r], 1, &Aext[p_.r], 1, wf, 1, F);
+          }
+          if constexpr (HasBaseAcc<Field>::value) {
+            const auto &B = F.base_field();
+            for (size_t j = 0; j < tail; ++j) {
+              F.mac_base(tail_acc[j], Aext[p_.block + j],
+                         B.of_scalar(row16[p_.block + j]));
+            }
+          } else {
+            for (size_t j = 0; j < tail; ++j) {
+              F.add(y[p_.block + j],
+                    F.mulf(Aext[p_.block + j], F.of_scalar(row16[p_.block + j])));
+            }
+          }
+          continue;
+        }
+      }
       const Elt *row = row_at(i + p_.iw, &buf[0], *interpA);
-      Blas<Field>::vaxpy(p_.dblock, &y[0], 1, &Aext[0], 1, row, 1, F);
+      if (is_witness_row(i + p_.iw)) {
+        if (full_index_[i] == kBits) {
+          const uint64_t *b = &wbits_[i * words_];
+          for (size_t j = 0; j < p_.w; ++j) {
+            const Elt pick[2] = {zero, Aext[p_.r + j]};
+            F.add(y[p_.r + j], pick[(b[j / 64] >> (j % 64)) & 1]);
+          }
+        } else {
+          Blas<Field>::vaxpy(p_.w, &y[p_.r], 1, &Aext[p_.r], 1, &row[p_.r], 1,
+                             F);
+        }
+        if constexpr (HasBaseAcc<Field>::value) {
+          if (i < nsub_rows_) {
+            for (size_t j = 0; j < tail; ++j) {
+              F.mac_base(tail_acc[j], Aext[p_.block + j],
+                         row[p_.block + j].e[0]);
+            }
+          } else {
+            Blas<Field>::vaxpy(tail, &y[p_.block], 1, &Aext[p_.block], 1,
+                               &row[p_.block], 1, F);
+          }
+        } else {
+          Blas<Field>::vaxpy(tail, &y[p_.block], 1, &Aext[p_.block], 1,
+                             &row[p_.block], 1, F);
+        }
+      } else {
+        Blas<Field>::vaxpy(p_.dblock - p_.r, &y[p_.r], 1, &Aext[p_.r], 1,
+                           &row[p_.r], 1, F);
+      }
+    }
+    if constexpr (HasBaseAcc<Field>::value) {
+      for (size_t j = 0; j < tail; ++j) {
+        F.add(y[p_.block + j], F.reduce_base(tail_acc[j]));
+      }
     }
   }
 
@@ -533,12 +778,45 @@ class LigeroProver {
                    const size_t idx[/*nreq*/],
                    const InterpolatorFactory &interpolator) {
     const auto interp = interpolator.make(p_.block, p_.block_enc);
+    std::vector<size_t> pos(p_.nreq);
+    for (size_t j = 0; j < p_.nreq; ++j) pos[j] = p_.dblock + idx[j];
+    std::unique_ptr<LCH14GF16> rs16;
+    std::vector<uint16_t> in16, out16;
+    if constexpr (kUseGF16) {
+      if (low_memory_ && nsub_rows_ > 0) {
+        rs16 = std::make_unique<LCH14GF16>(
+            p_.block, p_.block_enc,
+            static_cast<uint16_t>(field_->subfield_poly()));
+        in16.resize(p_.block);
+        out16.resize(p_.nreq);
+      }
+    }
     std::vector<Elt> buf(p_.block_enc);
     for (size_t i = 0; i < p_.nrow; ++i) {
+      if constexpr (kUseGF16) {
+        if (low_memory_ && is_witness_row(i) && (i - p_.iw) < nsub_rows_) {
+          witness_input_gf16(i - p_.iw, in16.data(), *field_);
+          rs16->interpolate_at(in16.data(), p_.nreq, pos.data(), out16.data());
+          Elt *dst = &proof.req_at(i, 0);
+          for (size_t j = 0; j < p_.nreq; ++j) {
+            dst[j] = field_->of_scalar(out16[j]);
+          }
+          continue;
+        }
+      }
       const Elt *row = row_at(i, &buf[0], *interp);
       Blas<Field>::gather(p_.nreq, &proof.req_at(i, 0), row + p_.dblock, idx);
     }
   }
+
+  template <class Fld, bool = HasBaseAcc<Fld>::value>
+  struct BaseAccType {
+    using type = char;
+  };
+  template <class Fld>
+  struct BaseAccType<Fld, true> {
+    using type = typename Fld::BaseAcc;
+  };
 
   static constexpr size_t kBits = ~size_t(0);
 
@@ -546,11 +824,13 @@ class LigeroProver {
   const bool low_memory_;
   MerkleCommitmentT<Crypto> mc_;
   const Field *field_ = nullptr;  // set by layout(); outlives the prover
+  size_t nsub_rows_ = 0;          // witness rows with all inputs in subfield
   // The encoded blinding rows, then the encoded quadratic rows.
   std::vector<Elt> special_ /*[iw + nrow - iq, block_enc]*/;
   // The encoded witness rows; empty with LOW_MEMORY.
   std::vector<Elt> wenc_ /*[nwrow, block_enc]*/;
   std::vector<Elt> wrand_ /*[nwrow, r]*/;
+  std::vector<uint16_t> wrand_sub_ /*[nsub_rows_, r]*/;
   size_t words_; /* 64-bit words per row */
   std::vector<size_t> full_index_; /*[nwrow] kBits, or the full row index */
   std::vector<uint64_t> wbits_ /*[nwrow, words_]*/;
