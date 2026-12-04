@@ -89,7 +89,8 @@ class ProverLayers {
         V = finalV.get();
       }
 
-      bool ok = eval_quad(circ->l[l].quad.get(), V, W, F);
+      bool ok = eval_quad(circ->l[l].quad.get(), V, W, F,
+                          circ->l[l].keccak_post.get());
       if (!ok) {
         // Early exit in case of assertion failure.
         // In this case IN is only partially allocated.
@@ -216,7 +217,7 @@ class ProverLayers {
         const corner_t nv = circ->l[l - 1].nw;
         auto out = std::make_unique<PackedLayer>(nc, nv, F);
         if (!eval_layer(circ->l[l].quad.get(), nv, input(l), out.get(), terms,
-                        start, row, F)) {
+                        start, row, F, circ->l[l].keccak_post.get())) {
           return false;
         }
         if (!keep_all && l + 1 < nl && l % stride != 0) in[l].reset();
@@ -232,13 +233,16 @@ class ProverLayers {
     }
 
     // Sumcheck, with one buffer of the layer after the packed copy rounds
-    // (1/8 of the copies in characteristic two when logc >= 3, a quarter for
-    // two packed rounds, half for one), storing only wires referenced by
-    // EQUAD, plus EQ pair sums and a scaled-wire scratch buffer.
+    // (1/16 of the copies in characteristic two when logc >= 4, 1/8 when
+    // logc == 3, a quarter for two packed rounds, half for one), storing only
+    // wires referenced by EQUAD, plus EQ pair sums and a scaled-wire scratch
+    // buffer.
     const corner_t nc_work =
-        (Field::kCharacteristicTwo && circ->logc >= 3)
-            ? (nc + 7) / 8
-            : (circ->logc >= 2 ? (nc + 3) / 4 : (nc + 1) / 2);
+        (Field::kCharacteristicTwo && circ->logc >= 4)
+            ? (nc + 15) / 16
+            : ((Field::kCharacteristicTwo && circ->logc >= 3)
+                   ? (nc + 7) / 8
+                   : (circ->logc >= 2 ? (nc + 3) / 4 : (nc + 1) / 2));
     const size_t work_cap =
         circ->logc <= 1
             ? size_t(nc_work) * max_wires
@@ -299,7 +303,7 @@ class ProverLayers {
       ts.begin_layer(alpha, beta, ly);
       Eqs<Field> EQ(logc, nc, bnd.q, F);
       auto EQUAD =
-          clr->quad->bind_g(bnd.logv, bnd.g[0], bnd.g[1], alpha, beta, F);
+          clr->bind_g(bnd.logv, bnd.g[0], bnd.g[1], alpha, beta, F);
 
       run(ly, &EQ, EQUAD.get(), alpha);
 
@@ -309,13 +313,133 @@ class ProverLayers {
     }
   }
 
+  static void apply_keccak_post_dense(Dense<Field>* V, const KeccakPost& kp,
+                                      const Field& F) {
+    static constexpr auto rot = KeccakPost::rot_table();
+    const corner_t n0 = V->n0_;
+    std::vector<Elt> u(1600), b(1600), r(1600), C(5 * 64);
+    for (corner_t c = 0; c < n0; ++c) {
+      for (size_t k = 0; k < 1600; ++k) u[k] = V->v_[n0 * kp.wire[k] + c];
+      for (size_t x = 0; x < 5; ++x) {
+        for (size_t z = 0; z < 64; ++z) {
+          Elt s = u[KeccakPost::idx(x, 0, z)];
+          for (size_t y = 1; y < 5; ++y) F.add(s, u[KeccakPost::idx(x, y, z)]);
+          C[64 * x + z] = s;
+        }
+      }
+      for (size_t x = 0; x < 5; ++x) {
+        const size_t xm1 = (x + 4) % 5, xp1 = (x + 1) % 5;
+        for (size_t z = 0; z < 64; ++z) {
+          const Elt d = F.addf(C[64 * xm1 + z], C[64 * xp1 + ((z + 63) & 63)]);
+          for (size_t y = 0; y < 5; ++y) {
+            b[KeccakPost::idx(x, y, z)] =
+                F.addf(u[KeccakPost::idx(x, y, z)], d);
+          }
+        }
+      }
+      for (size_t x = 0; x < 5; ++x) {
+        for (size_t y = 0; y < 5; ++y) {
+          const size_t sh = rot[x][y];
+          for (size_t z = 0; z < 64; ++z) {
+            r[KeccakPost::idx(x, y, (z + sh) & 63)] =
+                b[KeccakPost::idx(x, y, z)];
+          }
+        }
+      }
+      for (size_t x = 0; x < 5; ++x) {
+        for (size_t y = 0; y < 5; ++y) {
+          const size_t rx = (x + 3 * y) % 5;
+          for (size_t z = 0; z < 64; ++z) {
+            V->v_[n0 * kp.wire[KeccakPost::idx(x, y, z)] + c] =
+                r[KeccakPost::idx(rx, x, z)];
+          }
+        }
+      }
+    }
+  }
+
+  static void apply_keccak_post_packed(PackedLayer* out, const KeccakPost& kp,
+                                       const Field& F) {
+    static constexpr auto rot = KeccakPost::rot_table();
+    const size_t words = out->words();
+    if constexpr (Field::kCharacteristicTwo) {
+      bool all_bits = true;
+      for (size_t k = 0; k < 1600; ++k) {
+        if (out->bits(kp.wire[k]) == nullptr) {
+          all_bits = false;
+          break;
+        }
+      }
+      if (all_bits) {
+        // Word-parallel 64-copies-at-a-time theta + rho + pi.
+        std::vector<uint64_t> C(5 * 64 * words), B(1600 * words),
+            R(1600 * words);
+        for (size_t x = 0; x < 5; ++x) {
+          for (size_t z = 0; z < 64; ++z) {
+            const uint64_t* u0 = out->bits(kp.wire[KeccakPost::idx(x, 0, z)]);
+            const uint64_t* u1 = out->bits(kp.wire[KeccakPost::idx(x, 1, z)]);
+            const uint64_t* u2 = out->bits(kp.wire[KeccakPost::idx(x, 2, z)]);
+            const uint64_t* u3 = out->bits(kp.wire[KeccakPost::idx(x, 3, z)]);
+            const uint64_t* u4 = out->bits(kp.wire[KeccakPost::idx(x, 4, z)]);
+            uint64_t* dst = &C[(64 * x + z) * words];
+            for (size_t w = 0; w < words; ++w) {
+              dst[w] = u0[w] ^ u1[w] ^ u2[w] ^ u3[w] ^ u4[w];
+            }
+          }
+        }
+        std::vector<uint64_t> D(words);
+        for (size_t x = 0; x < 5; ++x) {
+          const size_t xm1 = (x + 4) % 5, xp1 = (x + 1) % 5;
+          for (size_t z = 0; z < 64; ++z) {
+            const uint64_t* c0 = &C[(64 * xm1 + z) * words];
+            const uint64_t* c1 = &C[(64 * xp1 + ((z + 63) & 63)) * words];
+            for (size_t w = 0; w < words; ++w) D[w] = c0[w] ^ c1[w];
+            for (size_t y = 0; y < 5; ++y) {
+              const size_t id = KeccakPost::idx(x, y, z);
+              const uint64_t* u = out->bits(kp.wire[id]);
+              uint64_t* dst = &B[id * words];
+              for (size_t w = 0; w < words; ++w) dst[w] = u[w] ^ D[w];
+            }
+          }
+        }
+        for (size_t x = 0; x < 5; ++x) {
+          for (size_t y = 0; y < 5; ++y) {
+            const size_t sh = rot[x][y];
+            for (size_t z = 0; z < 64; ++z) {
+              const size_t src_id = KeccakPost::idx(x, y, z);
+              const size_t dst_id = KeccakPost::idx(x, y, (z + sh) & 63);
+              std::copy(&B[src_id * words], &B[(src_id + 1) * words],
+                        &R[dst_id * words]);
+            }
+          }
+        }
+        for (size_t x = 0; x < 5; ++x) {
+          for (size_t y = 0; y < 5; ++y) {
+            const size_t rx = (x + 3 * y) % 5;
+            for (size_t z = 0; z < 64; ++z) {
+              out->set_bits(kp.wire[KeccakPost::idx(x, y, z)],
+                            &R[KeccakPost::idx(rx, x, z) * words]);
+            }
+          }
+        }
+        return;
+      }
+    }
+    // General fallback: unpack, apply dense, re-pack.
+    Dense<Field> tmp(out->n0(), out->n1());
+    out->unpack(tmp);
+    apply_keccak_post_dense(&tmp, kp, F);
+    *out = PackedLayer(tmp, F);
+  }
+
   // Evaluate the quadratic form
   //
   //         V[g,c] = QUAD[g|r,l] W[r,c] W[l,c]
   //
   // Returns false in the case the quad is an assert0 check that fails.
   bool eval_quad(const Quad<Field>* quad, Dense<Field>* V,
-                 const Dense<Field>* W, const Field& F) {
+                 const Dense<Field>* W, const Field& F,
+                 const KeccakPost* kp = nullptr) {
     check(V->n0_ == W->n0_, "V->n0_ == W->n0_");
     corner_t n0 = V->n0_;
 
@@ -340,6 +464,7 @@ class ProverLayers {
         }
       }
     }
+    if (kp != nullptr) apply_keccak_post_dense(V, *kp, F);
     return true;
   }
 
@@ -361,7 +486,7 @@ class ProverLayers {
   bool eval_layer(const Quad<Field>* quad, corner_t nv, const PackedLayer& W,
                   PackedLayer* out, std::vector<ecorner>& terms,
                   std::vector<size_t>& start, std::vector<Elt>& row,
-                  const Field& F) {
+                  const Field& F, const KeccakPost* kp = nullptr) {
     const corner_t n0 = W.n0();
     check(row.size() >= n0, "row buffer too small");
     check(terms.size() >= quad->size() && start.size() > nv,
@@ -455,6 +580,10 @@ class ProverLayers {
           if (Vg[c] != zero) return false;
         }
       }
+    }
+    if (kp != nullptr) {
+      check(out != nullptr, "keccak_post requires output layer");
+      apply_keccak_post_packed(out, *kp, F);
     }
     return true;
   }
@@ -842,6 +971,297 @@ class ProverLayers {
     index_t eq_i;
   };
 
+  // A 5-wire cyclic quadratic row (e.g. Keccak chi): 5 bit wires w[0..4] with
+  // linear coefficients lv[x] on (0, w[x]) and quadratic coefficients qv[x] on
+  // (w[x], w[(x+1)%5]). Automatically detected from EQUAD in characteristic 2.
+  struct ChiRow {
+    corner_t w[5];
+    corner_t slot[5];
+    Elt lv[5];
+    Elt qv[5];
+  };
+
+  static void detect_chi_rows(const HQuad<Field>* EQUAD, const PackedLayer& W,
+                              std::vector<ChiRow>& chi_rows,
+                              std::vector<index_t>& rem_terms,
+                              const Field& F) {
+    chi_rows.clear();
+    rem_terms.clear();
+    if constexpr (!Field::kCharacteristicTwo) {
+      rem_terms.resize(EQUAD->n_);
+      for (index_t i = 0; i < EQUAD->n_; ++i) rem_terms[i] = i;
+      return;
+    }
+    const corner_t nw = W.n1();
+    if (nw < 6 || !is_all_ones_bits(W, 0, W.n0())) {
+      rem_terms.resize(EQUAD->n_);
+      for (index_t i = 0; i < EQUAD->n_; ++i) rem_terms[i] = i;
+      return;
+    }
+    struct Edge {
+      corner_t to;
+      index_t eq_i;
+    };
+    std::vector<uint8_t> deg(nw, 0);
+    std::vector<Edge> adj(2 * nw);
+    constexpr index_t kNoTerm = ~index_t(0);
+    std::vector<index_t> lin_term(nw, kNoTerm);
+    for (index_t i = 0; i < EQUAD->n_; ++i) {
+      const corner_t r(EQUAD->hc_[i].h[0]);
+      const corner_t l(EQUAD->hc_[i].h[1]);
+      if (r == 0) {
+        if (l > 0 && l < nw) lin_term[l] = i;
+        continue;
+      }
+      if (r == l) {
+        deg[r] = 99;
+        continue;
+      }
+      if (deg[r] < 2) adj[2 * r + deg[r]] = Edge{l, i};
+      if (deg[r] < 99) ++deg[r];
+      if (deg[l] < 2) adj[2 * l + deg[l]] = Edge{r, i};
+      if (deg[l] < 99) ++deg[l];
+    }
+    std::vector<uint8_t> visited(nw, 0);
+    std::vector<uint8_t> consumed(EQUAD->n_, 0);
+    for (corner_t start = 1; start < nw; ++start) {
+      if (visited[start] || deg[start] != 2 || W.bits(start) == nullptr) {
+        continue;
+      }
+      corner_t cyc[5];
+      index_t edges[5];
+      cyc[0] = start;
+      corner_t prev = start;
+      corner_t cur = adj[2 * start].to;
+      edges[0] = adj[2 * start].eq_i;
+      bool ok = true;
+      for (size_t step = 1; step < 5; ++step) {
+        if (cur == start || visited[cur] || deg[cur] != 2 ||
+            W.bits(cur) == nullptr) {
+          ok = false;
+          break;
+        }
+        cyc[step] = cur;
+        const Edge& e0 = adj[2 * cur];
+        const Edge& e1 = adj[2 * cur + 1];
+        const Edge& nxt = (e0.to == prev) ? e1 : e0;
+        edges[step] = nxt.eq_i;
+        prev = cur;
+        cur = nxt.to;
+      }
+      if (!ok || cur != start) continue;
+      ChiRow row;
+      for (size_t x = 0; x < 5; ++x) {
+        visited[cyc[x]] = 1;
+        row.w[x] = cyc[x];
+        row.slot[x] = kUnusedWire;
+        row.qv[x] = EQUAD->vc_[edges[x]].v;
+        consumed[edges[x]] = 1;
+        if (lin_term[cyc[x]] != kNoTerm) {
+          row.lv[x] = EQUAD->vc_[lin_term[cyc[x]]].v;
+          consumed[lin_term[cyc[x]]] = 1;
+        } else {
+          row.lv[x] = F.zero();
+        }
+      }
+      chi_rows.push_back(row);
+    }
+    rem_terms.reserve(EQUAD->n_);
+    for (index_t i = 0; i < EQUAD->n_; ++i) {
+      if (!consumed[i]) rem_terms.push_back(i);
+    }
+  }
+
+  // Folds a 32-entry bucket array indexed by 5-bit state s into the 5 quadratic
+  // edge sums pq[x] = sum_{bits x,(x+1)%5 set} cls[s] (zero field muls).
+  static void fold_chi32_quad(const Elt cls[32], Elt pq[5], const Field& F) {
+    // 8 states have both bits x and (x+1)%5 set; sum pairwise with XORs.
+    auto sum8 = [&](size_t a, size_t b, size_t c, size_t d, size_t e, size_t f,
+                    size_t g, size_t h) {
+      return F.addf(F.addf(F.addf(cls[a], cls[b]), F.addf(cls[c], cls[d])),
+                    F.addf(F.addf(cls[e], cls[f]), F.addf(cls[g], cls[h])));
+    };
+    // Edge 0: bits 0,1 (mask 0x03) -> 3,7,11,15,19,23,27,31
+    pq[0] = sum8(3, 7, 11, 15, 19, 23, 27, 31);
+    // Edge 1: bits 1,2 (mask 0x06) -> 6,7,14,15,22,23,30,31
+    pq[1] = sum8(6, 7, 14, 15, 22, 23, 30, 31);
+    // Edge 2: bits 2,3 (mask 0x0c) -> 12,13,14,15,28,29,30,31
+    pq[2] = sum8(12, 13, 14, 15, 28, 29, 30, 31);
+    // Edge 3: bits 3,4 (mask 0x18) -> 24,25,26,27,28,29,30,31
+    pq[3] = sum8(24, 25, 26, 27, 28, 29, 30, 31);
+    // Edge 4: bits 4,0 (mask 0x11) -> 17,19,21,23,25,27,29,31
+    pq[4] = sum8(17, 19, 21, 23, 25, 27, 29, 31);
+  }
+
+  // Folds a 32-entry bucket array into both the 5 linear bit sums pl[x] and
+  // the 5 quadratic edge sums pq[x] (zero field muls).
+  static void fold_chi32_lin_quad(const Elt cls[32], Elt pl[5], Elt pq[5],
+                                  const Field& F) {
+    fold_chi32_quad(cls, pq, F);
+    // Sum over each single bit x (16 states per bit, grouped by pairs).
+    Elt lo[16], hi[16];
+    for (size_t k = 0; k < 16; ++k) {
+      lo[k] = F.addf(cls[k], cls[k + 16]);
+      hi[k] = cls[k + 16];
+    }
+    Elt s4 = F.zero();
+    for (size_t k = 0; k < 16; ++k) F.add(s4, hi[k]);
+    pl[4] = s4;
+    Elt b0 = F.zero(), b1 = F.zero(), b2 = F.zero(), b3 = F.zero();
+    for (size_t k = 1; k < 16; ++k) {
+      if (k & 1) F.add(b0, lo[k]);
+      if (k & 2) F.add(b1, lo[k]);
+      if (k & 4) F.add(b2, lo[k]);
+      if (k & 8) F.add(b3, lo[k]);
+    }
+    pl[0] = b0;
+    pl[1] = b1;
+    pl[2] = b2;
+    pl[3] = b3;
+  }
+
+  // Evaluates all 5-bit ChiRows on pure pairs for packed copy round d
+  // (K = 1 << d, d in {0, 1, 2, 3}) in characteristic 2 using the exact
+  // polarization identity:
+  //   F(sum L_i a_i) = sum_i L_i F(a_i) + sum_{i<j} L_i L_j Q(a_i ^ a_j)
+  //   Q(sum L_i d_i) = sum_i L_i Q(d_i) + sum_{i<j} L_i L_j Q(d_i ^ d_j).
+  // Accumulates the 5 linear and 5 quadratic channels across all (i, j) before
+  // multiplying by lv[0..4] and qv[0..4] once per row (6x fewer muls).
+  template <size_t K>
+  static void chi_rows_packed(const std::vector<ChiRow>& chi_rows,
+                              const PackedLayer& W, const Round& rd,
+                              const std::vector<Elt>& eqx, const Elt L[K],
+                              Sums& s, const Field& F) {
+    if (chi_rows.empty() || rd.nfull == 0) return;
+    const corner_t nfull = rd.nfull;
+    const Elt zero = F.zero();
+    std::vector<uint8_t> sa(K * nfull), sd(K * nfull);
+    Elt cls_f[32], cls_q[32];
+
+    for (const ChiRow& row : chi_rows) {
+      const uint64_t* b0 = W.bits(row.w[0]);
+      const uint64_t* b1 = W.bits(row.w[1]);
+      const uint64_t* b2 = W.bits(row.w[2]);
+      const uint64_t* b3 = W.bits(row.w[3]);
+      const uint64_t* b4 = W.bits(row.w[4]);
+      constexpr size_t kStep = 2 * K;
+      constexpr size_t kPerWord = 64 / kStep;
+      for (corner_t p0 = 0; p0 < nfull; p0 += kPerWord) {
+        const size_t wi = p0 / kPerWord;
+        uint64_t w0 = b0[wi], w1 = b1[wi], w2 = b2[wi], w3 = b3[wi],
+                 w4 = b4[wi];
+        const corner_t np = std::min<corner_t>(kPerWord, nfull - p0);
+        for (corner_t q = 0; q < np; ++q) {
+          uint8_t st[kStep];
+          for (size_t c = 0; c < kStep; ++c) {
+            st[c] = static_cast<uint8_t>((w0 & 1) | ((w1 & 1) << 1) |
+                                         ((w2 & 1) << 2) | ((w3 & 1) << 3) |
+                                         ((w4 & 1) << 4));
+            w0 >>= 1;
+            w1 >>= 1;
+            w2 >>= 1;
+            w3 >>= 1;
+            w4 >>= 1;
+          }
+          const corner_t p = p0 + q;
+          const size_t off = rd.t == 0 ? 0 : K;
+          for (size_t i = 0; i < K; ++i) {
+            sa[i * nfull + p] = st[off + i];
+            sd[i * nfull + p] = static_cast<uint8_t>(st[i] ^ st[K + i]);
+          }
+        }
+      }
+      const auto mz = Mac::zero(F);
+      typename Mac::Acc lin_acc[5] = {mz, mz, mz, mz, mz};
+      typename Mac::Acc qt_acc[5] = {mz, mz, mz, mz, mz};
+      typename Mac::Acc q2_acc[5] = {mz, mz, mz, mz, mz};
+      Elt pl[5], pq[5], pq2[5];
+
+      for (size_t i = 0; i < K; ++i) {
+        for (size_t k = 0; k < 32; ++k) {
+          cls_f[k] = zero;
+          cls_q[k] = zero;
+        }
+        const uint8_t* sai = &sa[i * nfull];
+        const uint8_t* sdi = &sd[i * nfull];
+        for (corner_t p = 0; p < nfull; ++p) {
+          F.add(cls_f[sai[p]], eqx[p]);
+          F.add(cls_q[sdi[p]], eqx[p]);
+        }
+        fold_chi32_lin_quad(cls_f, pl, pq, F);
+        fold_chi32_quad(cls_q, pq2, F);
+        if constexpr (K == 1) {
+          for (size_t x = 0; x < 5; ++x) {
+            if (row.lv[x] != zero) F.add(s.ht, F.mulf(row.lv[x], pl[x]));
+            F.add(s.ht, F.mulf(row.qv[x], pq[x]));
+            F.add(s.h2, F.mulf(row.qv[x], pq2[x]));
+          }
+        } else {
+          const Elt& li = L[i];
+          for (size_t x = 0; x < 5; ++x) {
+            Mac::mac(lin_acc[x], li, pl[x], F);
+            Mac::mac(qt_acc[x], li, pq[x], F);
+            Mac::mac(q2_acc[x], li, pq2[x], F);
+          }
+        }
+      }
+      for (size_t i = 0; i < K; ++i) {
+        const uint8_t* sai = &sa[i * nfull];
+        const uint8_t* sdi = &sd[i * nfull];
+        for (size_t j = i + 1; j < K; ++j) {
+          for (size_t k = 0; k < 32; ++k) {
+            cls_f[k] = zero;
+            cls_q[k] = zero;
+          }
+          const uint8_t* saj = &sa[j * nfull];
+          const uint8_t* sdj = &sd[j * nfull];
+          for (corner_t p = 0; p < nfull; ++p) {
+            F.add(cls_f[sai[p] ^ saj[p]], eqx[p]);
+            F.add(cls_q[sdi[p] ^ sdj[p]], eqx[p]);
+          }
+          fold_chi32_quad(cls_f, pq, F);
+          fold_chi32_quad(cls_q, pq2, F);
+          const Elt lij = F.mulf(L[i], L[j]);
+          for (size_t x = 0; x < 5; ++x) {
+            Mac::mac(qt_acc[x], lij, pq[x], F);
+            Mac::mac(q2_acc[x], lij, pq2[x], F);
+          }
+        }
+      }
+      if constexpr (K > 1) {
+        for (size_t x = 0; x < 5; ++x) {
+          if (row.lv[x] != zero) {
+            F.add(s.ht, F.mulf(row.lv[x], Mac::reduce(lin_acc[x], F)));
+          }
+          F.add(s.ht, F.mulf(row.qv[x], Mac::reduce(qt_acc[x], F)));
+          F.add(s.h2, F.mulf(row.qv[x], Mac::reduce(q2_acc[x], F)));
+        }
+      }
+    }
+  }
+
+  template <class Entry>
+  static void chi_rows_last_pair(const std::vector<ChiRow>& chi_rows,
+                                 const Round& rd, corner_t c,
+                                 const Entry& entry, Sums& s, const Field& F) {
+    if (chi_rows.empty()) return;
+    const Elt z0 = entry(0, c), z1 = entry(0, c + 1);
+    for (const ChiRow& row : chi_rows) {
+      Elt x0[5], x1[5];
+      for (size_t x = 0; x < 5; ++x) {
+        x0[x] = entry(row.w[x], c);
+        x1[x] = entry(row.w[x], c + 1);
+      }
+      for (size_t x = 0; x < 5; ++x) {
+        if (row.lv[x] != F.zero()) {
+          last_pair(rd, z0, z1, x0[x], x1[x], row.lv[x], s, F);
+        }
+        const size_t xn = (x + 1) % 5;
+        last_pair(rd, x0[x], x1[x], x0[xn], x1[xn], row.qv[x], s, F);
+      }
+    }
+  }
+
   static bool is_all_ones_bits(const PackedLayer& W, corner_t w,
                                corner_t nbits) {
     if (w >= W.n1()) return false;
@@ -908,6 +1328,7 @@ class ProverLayers {
                    TranscriptSumcheck<Field, Crypto>& ts, bindings& bnd,
                    size_t ly, size_t first, corner_t nc, size_t logc,
                    Eqs<Field>* EQ, HQuad<Field>* EQUAD, Dense<Field>* W,
+                   const std::vector<ChiRow>& chi_rows,
                    const std::vector<size_t>& r_start,
                    const std::vector<GroupedTerm>& gterms, corner_t slot0,
                    std::vector<Elt>& eqx, std::vector<Elt>& scaled, Elt claim,
@@ -933,6 +1354,55 @@ class ProverLayers {
       Sums s{zero, zero, zero, zero, zero};
       const corner_t last_c = 2 * rd.nfull;
       const bool has_last = last_c < n0;
+      const Elt* a0_wire = slot0 != kUnusedWire ? &W->v_[n0 * slot0] : nullptr;
+      for (const ChiRow& row : chi_rows) {
+        const Elt* aw[5];
+        for (size_t x = 0; x < 5; ++x) aw[x] = &W->v_[n0 * row.slot[x]];
+        Elt lin[5] = {zero, zero, zero, zero, zero};
+        const auto mz = Mac::zero(F);
+        typename Mac::Acc ht[5] = {mz, mz, mz, mz, mz};
+        typename Mac::Acc h2[5] = {mz, mz, mz, mz, mz};
+        for (corner_t p = 0; p < rd.nfull; ++p) {
+          const Elt& eqp = eqx[p];
+          Elt at[5], da[5], eqt[5], eqd[5];
+          for (size_t x = 0; x < 5; ++x) {
+            const Elt v0 = aw[x][2 * p], v1 = aw[x][2 * p + 1];
+            at[x] = rd.t == 0 ? v0 : v1;
+            da[x] = F.subf(v1, v0);
+            eqt[x] = F.mulf(eqp, at[x]);
+            eqd[x] = F.mulf(eqp, da[x]);
+            F.add(lin[x], eqt[x]);
+          }
+          for (size_t x = 0; x < 5; ++x) {
+            const size_t xn = (x + 1) % 5;
+            Mac::mac(ht[x], eqt[x], at[xn], F);
+            Mac::mac(h2[x], eqd[x], da[xn], F);
+          }
+        }
+        for (size_t x = 0; x < 5; ++x) {
+          if (row.lv[x] != zero) F.add(s.ht, F.mulf(row.lv[x], lin[x]));
+          F.add(s.ht, F.mulf(row.qv[x], Mac::reduce(ht[x], F)));
+          F.add(s.h2, F.mulf(row.qv[x], Mac::reduce(h2[x], F)));
+        }
+        if (has_last) {
+          const Elt z0 = a0_wire != nullptr ? a0_wire[last_c] : zero;
+          const Elt z1 = (a0_wire != nullptr && last_c + 1 < n0)
+                             ? a0_wire[last_c + 1]
+                             : zero;
+          Elt x0[5], x1[5];
+          for (size_t x = 0; x < 5; ++x) {
+            x0[x] = aw[x][last_c];
+            x1[x] = last_c + 1 < n0 ? aw[x][last_c + 1] : zero;
+          }
+          for (size_t x = 0; x < 5; ++x) {
+            if (row.lv[x] != zero) {
+              last_pair(rd, z0, z1, x0[x], x1[x], row.lv[x], s, F);
+            }
+            const size_t xn = (x + 1) % 5;
+            last_pair(rd, x0[x], x1[x], x0[xn], x1[xn], row.qv[x], s, F);
+          }
+        }
+      }
       for (corner_t rs = 0; rs < nused; ++rs) {
         const size_t t0 = r_start[rs], t1 = r_start[rs + 1];
         if (t0 == t1) continue;
@@ -1119,8 +1589,29 @@ class ProverLayers {
       }
     };
 
+    std::vector<ChiRow> chi_rows;
+    std::vector<index_t> rem_terms;
+    detect_chi_rows(EQUAD, W, chi_rows, rem_terms, F);
+
     Sums s{zero, zero, zero, zero, zero};
-    for (index_t i = 0; i < EQUAD->n_; ++i) {
+    if constexpr (Field::kCharacteristicTwo) {
+      if (!chi_rows.empty()) {
+        const Elt L1[1] = {F.one()};
+        chi_rows_packed<1>(chi_rows, W, rd, eqx, L1, s, F);
+        const corner_t c = 2 * rd.nfull;
+        if (c < n0) {
+          auto entry0 = [&](corner_t i, corner_t cc) {
+            if (cc >= n0) return zero;
+            if (const uint64_t* b = W.bits(i)) {
+              return value[(b[cc / 64] >> (cc % 64)) & 1];
+            }
+            return W.full(i)[cc];
+          };
+          chi_rows_last_pair(chi_rows, rd, c, entry0, s, F);
+        }
+      }
+    }
+    for (index_t i : rem_terms) {
       const corner_t r(EQUAD->hc_[i].h[0]);
       const corner_t l(EQUAD->hc_[i].h[1]);
       Elt ht = zero, h2 = zero;
@@ -1144,7 +1635,8 @@ class ProverLayers {
     EQ->bind(rnd, F);
 
     if (logc >= 2) {
-      // Build dense slot map for wires referenced by EQUAD and group terms by r.
+      // Build dense slot map for wires referenced by EQUAD and group residual
+      // terms by r.
       std::vector<corner_t> wire_slot(W.n1(), kUnusedWire);
       for (index_t i = 0; i < EQUAD->n_; ++i) {
         wire_slot[corner_t(EQUAD->hc_[i].h[0])] = 0;
@@ -1154,15 +1646,18 @@ class ProverLayers {
       for (corner_t w = 0; w < W.n1(); ++w) {
         if (wire_slot[w] != kUnusedWire) wire_slot[w] = nused++;
       }
+      for (ChiRow& row : chi_rows) {
+        for (size_t x = 0; x < 5; ++x) row.slot[x] = wire_slot[row.w[x]];
+      }
       std::vector<size_t> r_start(nused + 1, 0);
-      for (index_t i = 0; i < EQUAD->n_; ++i) {
+      for (index_t i : rem_terms) {
         ++r_start[wire_slot[corner_t(EQUAD->hc_[i].h[0])] + 1];
       }
       for (corner_t rs = 0; rs < nused; ++rs) r_start[rs + 1] += r_start[rs];
-      std::vector<GroupedTerm> gterms(EQUAD->n_);
+      std::vector<GroupedTerm> gterms(rem_terms.size());
       {
         std::vector<size_t> pos = r_start;
-        for (index_t i = 0; i < EQUAD->n_; ++i) {
+        for (index_t i : rem_terms) {
           const corner_t rs = wire_slot[corner_t(EQUAD->hc_[i].h[0])];
           const corner_t ls = wire_slot[corner_t(EQUAD->hc_[i].h[1])];
           gterms[pos[rs]++] = GroupedTerm{ls, i};
@@ -1170,14 +1665,23 @@ class ProverLayers {
       }
       const corner_t slot0 = W.n1() > 0 ? wire_slot[0] : kUnusedWire;
 
-      round1(pr, pad, ts, bnd, ly, nc, EQ, EQUAD, W, rnd, eqx, claim, F);
+      round1(pr, pad, ts, bnd, ly, nc, EQ, EQUAD, W, chi_rows, rem_terms, rnd,
+             eqx, claim, F);
       size_t first = 2;
       if constexpr (Field::kCharacteristicTwo) {
         if (logc >= 3) {
-          round2(pr, pad, ts, bnd, ly, nc, EQ, EQUAD, W, rnd, bnd.q[1], eqx,
-                 claim, F);
-          bind3(W, rnd, bnd.q[1], bnd.q[2], wire_slot, nused, work, F);
-          first = 3;
+          round2(pr, pad, ts, bnd, ly, nc, EQ, EQUAD, W, chi_rows, rem_terms,
+                 rnd, bnd.q[1], eqx, claim, F);
+          if (logc >= 4) {
+            round3(pr, pad, ts, bnd, ly, nc, EQ, EQUAD, W, chi_rows, rem_terms,
+                   rnd, bnd.q[1], bnd.q[2], eqx, claim, F);
+            bind4(W, rnd, bnd.q[1], bnd.q[2], bnd.q[3], wire_slot, nused, work,
+                  F);
+            first = 4;
+          } else {
+            bind3(W, rnd, bnd.q[1], bnd.q[2], wire_slot, nused, work, F);
+            first = 3;
+          }
         } else {
           bind2(W, rnd, bnd.q[1], wire_slot, nused, work, F);
         }
@@ -1185,7 +1689,7 @@ class ProverLayers {
         bind2(W, rnd, bnd.q[1], wire_slot, nused, work, F);
       }
       copy_rounds(pr, pad, ts, bnd, ly, first, nc, logc, EQ, EQUAD, work,
-                  r_start, gterms, slot0, eqx, scaled, claim, F);
+                  chi_rows, r_start, gterms, slot0, eqx, scaled, claim, F);
       expand_unused_wires(W, logc, nc, bnd, wire_slot, nused, work, F);
       hand_rounds(pr, pad, ts, bnd, ly, logw, EQ, EQUAD, work, F,
                   /*lazy=*/true);
@@ -1236,8 +1740,9 @@ class ProverLayers {
   void round1(Proof<Field>* pr, const Proof<Field>* pad,
               TranscriptSumcheck<Field, Crypto>& ts, bindings& bnd, size_t ly,
               corner_t nc, Eqs<Field>* EQ, HQuad<Field>* EQUAD,
-              const PackedLayer& W, const Elt& r0, std::vector<Elt>& eqx,
-              Elt& claim, const Field& F) {
+              const PackedLayer& W, const std::vector<ChiRow>& chi_rows,
+              const std::vector<index_t>& rem_terms, const Elt& r0,
+              std::vector<Elt>& eqx, Elt& claim, const Field& F) {
     // BND.q[1] is still the copy binding of EQ.
     const Round rd = begin_round(*EQ, 1, nc, bnd.q[1], eqx, F);
     const corner_t n0 = W.n0();
@@ -1257,7 +1762,15 @@ class ProverLayers {
       return F.addf(x, F.mulf(r0, F.subf(at(2 * e + 1), x)));
     };
     Sums s{zero, zero, zero, zero, zero};
-    for (index_t i = 0; i < EQUAD->n_; ++i) {
+    if constexpr (Field::kCharacteristicTwo) {
+      if (!chi_rows.empty()) {
+        const Elt L2[2] = {F.subf(F.one(), r0), r0};
+        chi_rows_packed<2>(chi_rows, W, rd, eqx, L2, s, F);
+        const corner_t c = 2 * rd.nfull;
+        if (c < rd.n0) chi_rows_last_pair(chi_rows, rd, c, entry, s, F);
+      }
+    }
+    for (index_t i : rem_terms) {
       const corner_t r(EQUAD->hc_[i].h[0]);
       const corner_t l(EQUAD->hc_[i].h[1]);
       // H[0]: the coefficients of sum E[p] v_r(T) v_l(T), H[1] of sum E[p]
@@ -1371,8 +1884,10 @@ class ProverLayers {
   void round2(Proof<Field>* pr, const Proof<Field>* pad,
               TranscriptSumcheck<Field, Crypto>& ts, bindings& bnd, size_t ly,
               corner_t nc, Eqs<Field>* EQ, HQuad<Field>* EQUAD,
-              const PackedLayer& W, const Elt& r0, const Elt& r1,
-              std::vector<Elt>& eqx, Elt& claim, const Field& F) {
+              const PackedLayer& W, const std::vector<ChiRow>& chi_rows,
+              const std::vector<index_t>& rem_terms, const Elt& r0,
+              const Elt& r1, std::vector<Elt>& eqx, Elt& claim,
+              const Field& F) {
     static_assert(Field::kCharacteristicTwo,
                   "round2 packed path requires characteristic two");
     const Round rd = begin_round(*EQ, 2, nc, bnd.q[2], eqx, F);
@@ -1424,7 +1939,12 @@ class ProverLayers {
     };
 
     Sums s{zero, zero, zero, zero, zero};
-    for (index_t i = 0; i < EQUAD->n_; ++i) {
+    if (!chi_rows.empty()) {
+      chi_rows_packed<4>(chi_rows, W, rd, eqx, L, s, F);
+      const corner_t c = 2 * rd.nfull;
+      if (c < rd.n0) chi_rows_last_pair(chi_rows, rd, c, entry, s, F);
+    }
+    for (index_t i : rem_terms) {
       const corner_t r(EQUAD->hc_[i].h[0]);
       const corner_t l(EQUAD->hc_[i].h[1]);
       const Elt& v = EQUAD->vc_[i].v;
@@ -1666,6 +2186,181 @@ class ProverLayers {
     EQ->bind(rnd, F);
   }
 
+  // The fourth copy round in characteristic two (logc >= 4), directly from the
+  // packed input W and challenges (R0, R1, R2): 16 copies per pure pair.
+  // ChiRows use the polarized 32-bucket bit-level kernel (zero field muls in
+  // the inner loop); residual terms use a 256-entry L1 table over 8 bits.
+  template <class Crypto>
+  void round3(Proof<Field>* pr, const Proof<Field>* pad,
+              TranscriptSumcheck<Field, Crypto>& ts, bindings& bnd, size_t ly,
+              corner_t nc, Eqs<Field>* EQ, HQuad<Field>* EQUAD,
+              const PackedLayer& W, const std::vector<ChiRow>& chi_rows,
+              const std::vector<index_t>& rem_terms, const Elt& r0,
+              const Elt& r1, const Elt& r2, std::vector<Elt>& eqx, Elt& claim,
+              const Field& F) {
+    static_assert(Field::kCharacteristicTwo,
+                  "round3 packed path requires characteristic two");
+    const Round rd = begin_round(*EQ, 3, nc, bnd.q[3], eqx, F);
+    const corner_t n0 = W.n0();
+    const Elt zero = F.zero(), one = F.one();
+    const Elt s0 = F.subf(one, r0), s1 = F.subf(one, r1), s2 = F.subf(one, r2);
+    const Elt L2[4] = {F.mulf(s0, s1), F.mulf(r0, s1), F.mulf(s0, r1),
+                       F.mulf(r0, r1)};
+    const Elt L[8] = {F.mulf(L2[0], s2), F.mulf(L2[1], s2), F.mulf(L2[2], s2),
+                      F.mulf(L2[3], s2), F.mulf(L2[0], r2), F.mulf(L2[1], r2),
+                      F.mulf(L2[2], r2), F.mulf(L2[3], r2)};
+    Elt table256[256];
+    table256[0] = zero;
+    for (size_t bit = 0; bit < 8; ++bit) {
+      const size_t step = size_t(1) << bit;
+      for (size_t k = 0; k < step; ++k) {
+        table256[k + step] = F.addf(table256[k], L[bit]);
+      }
+    }
+    const bool w0_ones = is_all_ones_bits(W, 0, 16 * rd.nfull);
+
+    auto entry = [&](corner_t i, corner_t e) {
+      if (8 * e >= n0) return zero;
+      if (const uint64_t* b = W.bits(i)) {
+        return table256[(b[e / 8] >> (8 * (e % 8))) & 255];
+      }
+      if constexpr (HasBaseAcc<Field>::value) {
+        if (const auto* sb = W.base(i)) {
+          auto acc = F.base_acc();
+          for (size_t j = 0; j < 8 && 8 * e + j < n0; ++j) {
+            F.mac_base(acc, L[j], sb[8 * e + j]);
+          }
+          return F.reduce_base(acc);
+        }
+      }
+      const auto f = W.full(i);
+      auto acc = Mac::zero(F);
+      for (size_t j = 0; j < 8 && 8 * e + j < n0; ++j) {
+        Mac::mac(acc, L[j], f[8 * e + j], F);
+      }
+      return Mac::reduce(acc, F);
+    };
+
+    Sums s{zero, zero, zero, zero, zero};
+    if (!chi_rows.empty()) {
+      chi_rows_packed<8>(chi_rows, W, rd, eqx, L, s, F);
+      const corner_t c = 2 * rd.nfull;
+      if (c < rd.n0) chi_rows_last_pair(chi_rows, rd, c, entry, s, F);
+    }
+    for (index_t i : rem_terms) {
+      const corner_t r(EQUAD->hc_[i].h[0]);
+      const corner_t l(EQUAD->hc_[i].h[1]);
+      const Elt& v = EQUAD->vc_[i].v;
+      const uint64_t* br = W.bits(r);
+      const uint64_t* bl = W.bits(l);
+      if (r == 0 && w0_ones && bl != nullptr) {
+        Elt cls_lo[16], cls_hi[16];
+        for (size_t k = 0; k < 16; ++k) {
+          cls_lo[k] = zero;
+          cls_hi[k] = zero;
+        }
+        for (corner_t p = 0; p < rd.nfull; ++p) {
+          const uint8_t byte = static_cast<uint8_t>(
+              (bl[p / 4] >> (16 * (p % 4) + 8 * rd.t)) & 255);
+          F.add(cls_lo[byte & 15], eqx[p]);
+          F.add(cls_hi[byte >> 4], eqx[p]);
+        }
+        Elt h[8] = {zero, zero, zero, zero, zero, zero, zero, zero};
+        fold16(cls_lo, h[0], h[1], h[2], h[3], F);
+        fold16(cls_hi, h[4], h[5], h[6], h[7], F);
+        auto acc = Mac::zero(F);
+        for (size_t j = 0; j < 8; ++j) Mac::mac(acc, L[j], h[j], F);
+        F.add(s.ht, F.mulf(v, Mac::reduce(acc, F)));
+      } else if (br != nullptr && bl != nullptr) {
+        auto st = Mac::zero(F), s2 = Mac::zero(F);
+        for (corner_t p = 0; p < rd.nfull; ++p) {
+          const unsigned sh = static_cast<unsigned>(16 * (p % 4));
+          const uint16_t wr = static_cast<uint16_t>((br[p / 4] >> sh) & 0xffff);
+          const uint16_t wl = static_cast<uint16_t>((bl[p / 4] >> sh) & 0xffff);
+          const uint8_t r0b = wr & 255, r1b = wr >> 8;
+          const uint8_t l0b = wl & 255, l1b = wl >> 8;
+          const Elt& eqp = eqx[p];
+          Mac::mac(st, eqp,
+                   F.mulf(table256[rd.t == 0 ? r0b : r1b],
+                          table256[rd.t == 0 ? l0b : l1b]),
+                   F);
+          Mac::mac(s2, eqp, F.mulf(table256[r0b ^ r1b], table256[l0b ^ l1b]),
+                   F);
+        }
+        F.add(s.ht, F.mulf(v, Mac::reduce(st, F)));
+        F.add(s.h2, F.mulf(v, Mac::reduce(s2, F)));
+      } else {
+        bool handled = false;
+        if constexpr (HasBaseAcc<Field>::value) {
+          const auto* sr = W.base(r);
+          const auto* sl = W.base(l);
+          if (r == 0 && w0_ones && sl != nullptr) {
+            const auto z = F.base_acc();
+            typename Field::BaseAcc acc[8] = {z, z, z, z, z, z, z, z};
+            const corner_t off = 8 * rd.t;
+            for (corner_t p = 0; p < rd.nfull; ++p) {
+              const Elt& eqp = eqx[p];
+              const auto* srow = sl + 16 * p + off;
+              for (size_t j = 0; j < 8; ++j) F.mac_base(acc[j], eqp, srow[j]);
+            }
+            auto m = Mac::zero(F);
+            for (size_t j = 0; j < 8; ++j) {
+              Mac::mac(m, L[j], F.reduce_base(acc[j]), F);
+            }
+            F.add(s.ht, F.mulf(v, Mac::reduce(m, F)));
+            handled = true;
+          } else if (r == l && sr != nullptr) {
+            const auto& B = F.base_field();
+            const auto z = F.base_acc();
+            typename Field::BaseAcc at[8] = {z, z, z, z, z, z, z, z};
+            typename Field::BaseAcc a2[8] = {z, z, z, z, z, z, z, z};
+            const corner_t off = 8 * rd.t;
+            for (corner_t p = 0; p < rd.nfull; ++p) {
+              const Elt& eqp = eqx[p];
+              const auto* s0p = sr + 16 * p;
+              const auto* s1p = s0p + 8;
+              const auto* st_src = s0p + off;
+              for (size_t j = 0; j < 8; ++j) {
+                F.mac_base(at[j], eqp, B.mulf(st_src[j], st_src[j]));
+                const auto d = B.addf(s0p[j], s1p[j]);
+                F.mac_base(a2[j], eqp, B.mulf(d, d));
+              }
+            }
+            auto mt = Mac::zero(F), m2 = Mac::zero(F);
+            for (size_t j = 0; j < 8; ++j) {
+              const Elt Lsq = F.mulf(L[j], L[j]);
+              Mac::mac(mt, Lsq, F.reduce_base(at[j]), F);
+              Mac::mac(m2, Lsq, F.reduce_base(a2[j]), F);
+            }
+            F.add(s.ht, F.mulf(v, Mac::reduce(mt, F)));
+            F.add(s.h2, F.mulf(v, Mac::reduce(m2, F)));
+            handled = true;
+          }
+        }
+        if (!handled) {
+          auto st = Mac::zero(F), s2 = Mac::zero(F);
+          for (corner_t p = 0; p < rd.nfull; ++p) {
+            const Elt x0 = entry(r, 2 * p), x1 = entry(r, 2 * p + 1);
+            const Elt y0 = entry(l, 2 * p), y1 = entry(l, 2 * p + 1);
+            Mac::mac(st, eqx[p],
+                     F.mulf(rd.t == 0 ? x0 : x1, rd.t == 0 ? y0 : y1), F);
+            Mac::mac(s2, eqx[p], F.mulf(F.subf(x1, x0), F.subf(y1, y0)), F);
+          }
+          F.add(s.ht, F.mulf(v, Mac::reduce(st, F)));
+          F.add(s.h2, F.mulf(v, Mac::reduce(s2, F)));
+        }
+      }
+      const corner_t c = 2 * rd.nfull;
+      if (c < rd.n0) {
+        last_pair(rd, entry(r, c), entry(r, c + 1), entry(l, c),
+                  entry(l, c + 1), v, s, F);
+      }
+    }
+    const Elt rnd = end_round(pr, pad, ts, ly, 3, rd, s, claim, F);
+    bnd.q[3] = rnd;
+    EQ->bind(rnd, F);
+  }
+
   // round1() for bit or base-coordinate wires R and L in odd
   // characteristic: the coefficients are products in the base field, and
   // E[p] times them is summed before its reduction (MacOf). False (nothing
@@ -1878,6 +2573,75 @@ class ProverLayers {
         auto acc = Mac::zero(F);
         for (size_t j = 0; j < 8 && 8 * k + j < n0; ++j) {
           Mac::mac(acc, L[j], f[8 * k + j], F);
+        }
+        x[k] = Mac::reduce(acc, F);
+      }
+    }
+  }
+
+  // Binds the first four copy variables of W into WORK (1/16 of the copies),
+  // storing only the NUSED wires referenced by EQUAD. Each bit wire combines
+  // two 256-entry L1 tables (one XOR per 16 copies, zero field muls).
+  static void bind4(const PackedLayer& W, const Elt& r0, const Elt& r1,
+                    const Elt& r2, const Elt& r3,
+                    const std::vector<corner_t>& wire_slot, corner_t nused,
+                    Dense<Field>* work, const Field& F) {
+    const corner_t n0 = W.n0(), ne = (n0 + 15) / 16;
+    check(work->v_.size() >= ne * nused, "work buffer too small");
+    work->n0_ = ne;
+    work->n1_ = nused;
+    const Elt one = F.one();
+    const Elt s0 = F.subf(one, r0), s1 = F.subf(one, r1), s2 = F.subf(one, r2),
+              s3 = F.subf(one, r3);
+    const Elt L2[4] = {F.mulf(s0, s1), F.mulf(r0, s1), F.mulf(s0, r1),
+                       F.mulf(r0, r1)};
+    const Elt L3[8] = {F.mulf(L2[0], s2), F.mulf(L2[1], s2), F.mulf(L2[2], s2),
+                       F.mulf(L2[3], s2), F.mulf(L2[0], r2), F.mulf(L2[1], r2),
+                       F.mulf(L2[2], r2), F.mulf(L2[3], r2)};
+    Elt L[16];
+    for (size_t j = 0; j < 8; ++j) {
+      L[j] = F.mulf(L3[j], s3);
+      L[j + 8] = F.mulf(L3[j], r3);
+    }
+    Elt tlo[256], thi[256];
+    tlo[0] = F.zero();
+    thi[0] = F.zero();
+    for (size_t bit = 0; bit < 8; ++bit) {
+      const size_t step = size_t(1) << bit;
+      for (size_t k = 0; k < step; ++k) {
+        tlo[k + step] = F.addf(tlo[k], L[bit]);
+        thi[k + step] = F.addf(thi[k], L[bit + 8]);
+      }
+    }
+    for (corner_t i = 0; i < W.n1(); ++i) {
+      const corner_t slot = wire_slot[i];
+      if (slot == kUnusedWire) continue;
+      Elt* x = &work->v_[ne * slot];
+      if (const uint64_t* b = W.bits(i)) {
+        for (corner_t k = 0; k < ne; ++k) {
+          const uint16_t u =
+              static_cast<uint16_t>((b[k / 4] >> (16 * (k % 4))) & 0xffff);
+          x[k] = F.addf(tlo[u & 255], thi[u >> 8]);
+        }
+        continue;
+      }
+      if constexpr (HasBaseAcc<Field>::value) {
+        if (const auto* sb = W.base(i)) {
+          for (corner_t k = 0; k < ne; ++k) {
+            auto acc = F.base_acc();
+            for (size_t j = 0; j < 16 && 16 * k + j < n0; ++j) {
+              F.mac_base(acc, L[j], sb[16 * k + j]);
+            }
+            x[k] = F.reduce_base(acc);
+          }
+          continue;
+        }
+      }
+      const auto f = W.full(i);
+      for (corner_t k = 0; k < ne; ++k) {
+        auto acc = Mac::zero(F);
+        for (size_t j = 0; j < 16 && 16 * k + j < n0; ++j) {
+          Mac::mac(acc, L[j], f[16 * k + j], F);
         }
         x[k] = Mac::reduce(acc, F);
       }

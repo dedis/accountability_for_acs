@@ -45,8 +45,13 @@ class CircuitWriter {
       }
     }
 
+    bool extended = sc_c.gf16_packed_witness;
+    for (const auto& layer : sc_c.l) {
+      if (layer.keccak_post != nullptr) extended = true;
+    }
+
     // Write header
-    bytes.push_back(0x1);  // version
+    bytes.push_back(extended ? 0x2 : 0x1);  // version
     serialize_field_id(bytes, field_id_);
     serialize_size(bytes, sc_c.nv);
     serialize_size(bytes, sc_c.nc);
@@ -60,6 +65,11 @@ class CircuitWriter {
     serialize_size(bytes, kvec->size());
     for (const auto& v : *kvec) {
       serialize_elt(bytes, v, f_);
+    }
+
+    if (extended) {
+      bytes.push_back(sc_c.gf16_packed_witness ? 1 : 0);
+      serialize_size(bytes, sc_c.npriv_words);
     }
 
     // Serialize layers and quads
@@ -77,6 +87,16 @@ class CircuitWriter {
         prevg = ec.g;
         prevh0 = ec.h[0];
         prevh1 = ec.h[1];
+      }
+      if (extended) {
+        if (layer.keccak_post != nullptr) {
+          bytes.push_back(1);
+          for (uint32_t w : layer.keccak_post->wire) {
+            serialize_num(bytes, w);
+          }
+        } else {
+          bytes.push_back(0);
+        }
       }
     }
 

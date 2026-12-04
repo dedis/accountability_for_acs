@@ -170,6 +170,36 @@ class Logic {
     bitvec& operator=(bitvec&&) = default;
   };
 
+  // Detect optional CompilerBackend::keccak_post support.
+  template <class B, class = void>
+  struct HasKeccakPost : std::false_type {};
+  template <class B>
+  struct HasKeccakPost<B, std::enable_if_t<B::kHasKeccakPost>>
+      : std::true_type {};
+  static constexpr bool kHasKeccakPost = HasKeccakPost<Backend>::value;
+
+  template <class B = Backend, std::enable_if_t<HasKeccakPost<B>::value, int> = 0>
+  void keccak_post(bitvec<64> A[5][5]) const {
+    EltW ops[1600];
+    for (size_t x = 0; x < 5; ++x) {
+      for (size_t y = 0; y < 5; ++y) {
+        const size_t base = 64 * (x + 5 * y);
+        for (size_t z = 0; z < 64; ++z) {
+          ops[base + z] = eval(A[x][y][z]);
+        }
+      }
+    }
+    bk_->keccak_post(ops);
+    for (size_t x = 0; x < 5; ++x) {
+      for (size_t y = 0; y < 5; ++y) {
+        const size_t base = 64 * (x + 5 * y);
+        for (size_t z = 0; z < 64; ++z) {
+          A[x][y][z] = BitW(ops[base + z], f_);
+        }
+      }
+    }
+  }
+
   // View for bitvec, used for clean initialization syntax.
   template <size_t N>
   struct bitvec_view {

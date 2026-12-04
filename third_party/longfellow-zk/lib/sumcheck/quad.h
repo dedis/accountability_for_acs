@@ -152,6 +152,15 @@ class Quad {
   std::unique_ptr<HQuad<Field>> bind_g(size_t logv, const Elt* G0,
                                        const Elt* G1, const Elt& alpha,
                                        const Elt& beta, const Field& F) const {
+    const size_t nv = size_t(1) << logv;
+    auto dot = Eqs<Field>::raw_eq2(logv, nv, G0, G1, alpha, F);
+    return bind_g_dot(dot, beta, F);
+  }
+
+  // g-bind using precomputed per-output weights DOT (not upstream).
+  std::unique_ptr<HQuad<Field>> bind_g_dot(const std::vector<Elt>& dot,
+                                           const Elt& beta,
+                                           const Field& F) const {
     check(n_ > 0, "n_ > 0");
     index_t final_size = 1;
     auto it = begin();
@@ -164,9 +173,6 @@ class Quad {
     }
 
     auto s = std::make_unique<HQuad<Field>>(final_size);
-
-    const size_t nv = size_t(1) << logv;
-    auto dot = Eqs<Field>::raw_eq2(logv, nv, G0, G1, alpha, F);
 
     index_t wr = 0;
     for (const auto& ec : *this) {
@@ -195,7 +201,13 @@ class Quad {
       const Field& F) const {
     const size_t nv = size_t(1) << logv;
     auto eqg = Eqs<Field>::raw_eq2(logv, nv, G0, G1, alpha, F);
+    return bind_gh_dot(eqg, beta, logw, H0, H1, F);
+  }
 
+  // Combined bind_g + bind_h using precomputed EQG weights (not upstream).
+  Elt bind_gh_dot(const std::vector<Elt>& eqg, const Elt& beta, size_t logw,
+                  const Elt H0[/*logw*/], const Elt H1[/*logw*/],
+                  const Field& F) const {
     const size_t nw = size_t(1) << logw;
     Eqs<Field> eqh0(logw, nw, H0, F);
     Eqs<Field> eqh1(logw, nw, H1, F);

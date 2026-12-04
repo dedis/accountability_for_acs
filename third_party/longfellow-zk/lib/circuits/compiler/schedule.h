@@ -49,6 +49,11 @@ class Scheduler {
   size_t nquad_terms_;
   size_t nwires_overhead_;
 
+  struct KeccakPostSpec {
+    size_t depth;
+    size_t ops[1600];
+  };
+
   Scheduler(const std::vector<node>& nodes, const Field& f)
       : f_(f),
         nodes_(nodes),
@@ -56,8 +61,9 @@ class Scheduler {
         nquad_terms_(0),
         nwires_overhead_(0) {}
 
-  std::unique_ptr<Circuit<Field>> mkcircuit(const std::vector<Elt>& constants,
-                                            size_t depth_ub, size_t nc) {
+  std::unique_ptr<Circuit<Field>> mkcircuit(
+      const std::vector<Elt>& constants, size_t depth_ub, size_t nc,
+      const std::vector<KeccakPostSpec>& keccak_posts = {}) {
     std::unique_ptr<Circuit<Field>> c = std::make_unique<Circuit<Field>>();
 
     // number of layers and copies
@@ -65,18 +71,11 @@ class Scheduler {
     c->nc = nc;
     c->logc = lg(nc);
 
-    auto lnodes = order_by_layer(constants, depth_ub);
+    std::vector<std::vector<quad_corner_t>> lops(nodes_.size());
+    auto lnodes = order_by_layer(constants, depth_ub, lops);
 
-    // TODO [matteof 2025-03-12] ASSIGN_WIRE_IDS() renames LNODES in
-    // order to sort it and assign LNODES[].DESIRED_WIRE ID.  Then it
-    // throws away the renamed LNODES.  Then FILL_LAYERS() renames
-    // LNODES again in order to produce the final quad.  It would be
-    // better to produce the quad directly in ASSIGN_WIRE_IDS().  Punt
-    // for now, this is just a performance optimization of the
-    // compiler anyway.
-    //
     assign_wire_ids(lnodes);
-    fill_layers(c.get(), depth_ub, lnodes);
+    fill_layers(c.get(), depth_ub, lnodes, lops, keccak_posts);
 
     return c;
   }
@@ -120,7 +119,8 @@ class Scheduler {
 
   // Convert the DAG of nodes into a layered dag of lnodes.
   std::vector<std::vector<lnode>> order_by_layer(
-      const std::vector<Elt>& constants, size_t depth_ub) {
+      const std::vector<Elt>& constants, size_t depth_ub,
+      std::vector<std::vector<quad_corner_t>>& lops) {
     // The source DAG is indexed by NODES_[OP].
     // The destination dag uses a two-dimensional indexing
     // scheme LNODES[D][LOP], where D is the depth.
@@ -132,7 +132,6 @@ class Scheduler {
     // there is no point in storing LOPS[OP] for D < D0.
 
     std::vector<std::vector<lnode>> lnodes(depth_ub);
-    std::vector<std::vector<quad_corner_t>> lops(nodes_.size());
 
     nwires_overhead_ = 0;
 
@@ -381,7 +380,9 @@ class Scheduler {
   }
 
   void fill_layers(Circuit<Field>* c, size_t depth_ub,
-                   const std::vector<std::vector<lnode>>& lnodes) {
+                   const std::vector<std::vector<lnode>>& lnodes,
+                   const std::vector<std::vector<quad_corner_t>>& lops,
+                   const std::vector<KeccakPostSpec>& keccak_posts) {
     check(depth_ub == lnodes.size(), "depth_ub == lnodes.size()");
 
     corner_t nv = corner_t(lnodes.at(depth_ub - 1).size());
@@ -397,10 +398,31 @@ class Scheduler {
       corner_t nw =
           corner_t(lnodes.at(d - 1).size());  // inputs[d] == outputs[d-1]
       nwires_ += nw;
+      std::unique_ptr<const KeccakPost> kp;
+      for (const auto& spec : keccak_posts) {
+        if (spec.depth == d) {
+          check(kp == nullptr, "at most one KeccakPost per layer");
+          auto p = std::make_unique<KeccakPost>();
+          const size_t nv_d = lnodes.at(d).size();
+          std::vector<uint8_t> used(nv_d, 0);
+          for (size_t k = 0; k < 1600; ++k) {
+            const size_t op = spec.ops[k];
+            check(!lops.at(op).empty(), "KeccakPost op not scheduled");
+            const quad_corner_t lop = lops.at(op).at(0);
+            const quad_corner_t w = lnodes.at(d).at(size_t(lop)).desired_wire_id;
+            check(size_t(w) < nv_d && !used[size_t(w)],
+                  "KeccakPost wire out of range or duplicate");
+            used[size_t(w)] = 1;
+            p->wire[k] = static_cast<uint32_t>(w);
+          }
+          kp = std::move(p);
+        }
+      }
       c->l.push_back(
           Layer<Field>{.nw = nw,
                        .logw = lg(nw),
-                       .quad = mkquad(lnodes.at(d), lnodes.at(d - 1))});
+                       .quad = mkquad(lnodes.at(d), lnodes.at(d - 1)),
+                       .keccak_post = std::move(kp)});
     }
   }
 

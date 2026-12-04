@@ -56,6 +56,9 @@ class CompilerBackend {
   V input_wire() const { return q_->input_wire(); }
   void output_wire(size_t n, V wire_id) const { q_->output_wire(n, wire_id); }
 
+  static constexpr bool kHasKeccakPost = true;
+  void keccak_post(V ops[1600]) const { q_->keccak_post(ops); }
+
  private:
   QuadCircuitF* q_;
 };

@@ -23,6 +23,7 @@
 #include <cstring>
 #include <vector>
 
+#include "algebra/base_coordinates.h"
 #include "algebra/blas.h"
 #include "merkle/merkle_commitment.h"
 #include "merkle/merkle_tree.h"
@@ -643,24 +644,58 @@ class LigeroRows {
 
   // Row I (elements I * W .. (I + 1) * W) into OUT[0, W).
   void row(size_t i, Elt out[/*w*/]) const {
+    using Mac = MacOf<Field>;
     const size_t w = p_.w, lo = i * w, hi = lo + w;
     Blas<Field>::clear(w, out, 1, f_);
-    for (size_t k = 0; k < nprow_; ++k) {
-      const LigeroProductRow<Field> &pr = prow_[k];
-      const size_t nv = pr.v.size();
-      const size_t end = pr.first + pr.u.size() * nv;
-      if (end <= lo || pr.first >= hi) continue;
-      size_t j = std::max(lo, pr.first) - pr.first;
-      const size_t jend = std::min(hi, end) - pr.first;
-      while (j < jend) {
-        const size_t ui = j / nv;
-        const Elt s = f_.mulf(pr.u[ui], alphal_[pr.c]);
-        const size_t stop = std::min(jend, (ui + 1) * nv);
-        size_t vj = j - ui * nv;
-        for (; j < stop; ++j, ++vj) {
-          f_.add(out[pr.first + j - lo], f_.mulf(s, pr.v[vj]));
+    for (size_t k = 0; k < nprow_;) {
+      const LigeroProductRow<Field> &pr0 = prow_[k];
+      const size_t nv = pr0.v.size();
+      const size_t nu = pr0.u.size();
+      const size_t first = pr0.first;
+      // Group consecutive product rows sharing (first, nu, nv) (e.g. the 16
+      // Frobenius-conjugate rows of a packed part) so their contributions are
+      // summed in wide Mac accumulators and reduced once per output element.
+      size_t k1 = k + 1;
+      while (k1 < nprow_ && prow_[k1].first == first &&
+             prow_[k1].u.size() == nu && prow_[k1].v.size() == nv) {
+        ++k1;
+      }
+      const size_t end = first + nu * nv;
+      if (end > lo && first < hi) {
+        size_t j = std::max(lo, first) - first;
+        const size_t jend = std::min(hi, end) - first;
+        if (k1 - k == 1) {
+          while (j < jend) {
+            const size_t ui = j / nv;
+            const Elt s = f_.mulf(pr0.u[ui], alphal_[pr0.c]);
+            const size_t stop = std::min(jend, (ui + 1) * nv);
+            size_t vj = j - ui * nv;
+            for (; j < stop; ++j, ++vj) {
+              f_.add(out[first + j - lo], f_.mulf(s, pr0.v[vj]));
+            }
+          }
+        } else {
+          const size_t grp = k1 - k;
+          std::vector<Elt> su(grp);
+          while (j < jend) {
+            const size_t ui = j / nv;
+            for (size_t g = 0; g < grp; ++g) {
+              const auto &pr = prow_[k + g];
+              su[g] = f_.mulf(pr.u[ui], alphal_[pr.c]);
+            }
+            const size_t stop = std::min(jend, (ui + 1) * nv);
+            size_t vj = j - ui * nv;
+            for (; j < stop; ++j, ++vj) {
+              auto acc = Mac::zero(f_);
+              for (size_t g = 0; g < grp; ++g) {
+                Mac::mac(acc, su[g], prow_[k + g].v[vj], f_);
+              }
+              f_.add(out[first + j - lo], Mac::reduce(acc, f_));
+            }
+          }
         }
       }
+      k = k1;
     }
     for (size_t t = start_[i]; t < start_[i + 1]; ++t) {
       const size_t id = order_[t];

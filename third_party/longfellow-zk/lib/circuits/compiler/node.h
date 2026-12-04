@@ -87,6 +87,7 @@ struct NodeInfoF {
   bool is_output;
   bool is_input;
   bool is_assert0;
+  bool is_opaque;  // output wire transformed in-place by a layer post-op
 
   NodeInfoF()
       : depth(0),
@@ -96,7 +97,8 @@ struct NodeInfoF {
         is_needed(false),
         is_output(false),
         is_input(false),
-        is_assert0(false) {}
+        is_assert0(false),
+        is_opaque(false) {}
 
   // we use the desired wire id only at the appropriate depth,
   // and not e.g. for copy wires.
@@ -133,11 +135,18 @@ struct NodeF {
 
   explicit NodeF(const std::vector<term>& terms) : terms(terms) {}
 
-  bool zero() const { return !info.is_input && terms.empty(); }
-  bool constant() const { return terms.size() == 1 && terms[0].constant(); }
-  bool linearp() const { return terms.size() == 1 && terms[0].linearp(); }
+  bool zero() const {
+    return !info.is_input && !info.is_opaque && terms.empty();
+  }
+  bool constant() const {
+    return !info.is_opaque && terms.size() == 1 && terms[0].constant();
+  }
+  bool linearp() const {
+    return !info.is_opaque && terms.size() == 1 && terms[0].linearp();
+  }
 
   bool operator==(const NodeF& y) const {
+    if (info.is_opaque || y.info.is_opaque) return false;
     if (info.is_input != y.info.is_input) return false;
     if (info.desired_wire_id_for_input != y.info.desired_wire_id_for_input)
       return false;

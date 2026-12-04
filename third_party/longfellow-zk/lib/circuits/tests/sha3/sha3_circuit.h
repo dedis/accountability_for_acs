@@ -180,6 +180,67 @@ class Sha3Circuit {
     }
   }
 
+  // Keccak-f[1600] with theta+rho+pi factored into Layer::keccak_post on
+  // characteristic-2 compiler backends (not upstream). Keeps each round sparse
+  // (~4,800 quad terms instead of ~53,000) with identical semantics.
+  void keccak_f_1600_factored(v64 A[5][5]) {
+    if constexpr (LogicCircuit::kHasKeccakPost &&
+                  LogicCircuit::Field::kCharacteristicTwo) {
+      auto chi_char2 = [&](const v64 in[5][5], v64 out[5][5]) {
+        for (size_t x = 0; x < 5; ++x) {
+          const size_t x1 = (x + 1) % 5;
+          const size_t x2 = (x + 2) % 5;
+          for (size_t y = 0; y < 5; ++y) {
+            for (size_t z = 0; z < 64; ++z) {
+              const auto a0 = lc_.eval(in[x][y][z]);
+              const auto a1 = lc_.eval(in[x1][y][z]);
+              const auto a2 = lc_.eval(in[x2][y][z]);
+              // a0 ^ (a2 & ~a1) = a0 + a2 + a2 * a1 in characteristic 2.
+              const auto v = lc_.add(lc_.add(a0, a2), lc_.mul(a2, a1));
+              out[x][y][z] = typename LogicCircuit::BitW(v, lc_.f_);
+            }
+          }
+        }
+      };
+      theta(A);
+      rho(A);
+      v64 A1[5][5];
+      pi(A, A1);
+      chi_char2(A1, A);
+      iota(A, 0);
+      for (size_t round = 1; round < 24; ++round) {
+        lc_.keccak_post(A);
+        chi_char2(A, A1);
+        for (size_t x = 0; x < 5; ++x) {
+          for (size_t y = 0; y < 5; ++y) A[x][y] = A1[x][y];
+        }
+        iota(A, round);
+      }
+    } else {
+      keccak_f_1600(A);
+    }
+  }
+
+  void keccak_f_1600_factored(v64 A[5][5], const BlockWitness& bw) {
+    bool mid_slice = false;
+    for (size_t round = 0; round < 23; ++round) {
+      if (sha3_slice_at(round)) mid_slice = true;
+    }
+    if (mid_slice) {
+      keccak_f_1600(A, bw);
+      return;
+    }
+    keccak_f_1600_factored(A);
+    if (sha3_slice_at(23)) {
+      for (size_t x = 0; x < 5; ++x) {
+        for (size_t y = 0; y < 5; ++y) {
+          sha3_vassert_eq(A[x][y], bw.a_intermediate[23][x][y]);
+          A[x][y] = bw.a_intermediate[23][x][y];
+        }
+      }
+    }
+  }
+
   void keccak_f_1600(v64 A[5][5], const BlockWitness& bw) {
     for (size_t round = 0; round < 24; ++round) {
       theta(A);

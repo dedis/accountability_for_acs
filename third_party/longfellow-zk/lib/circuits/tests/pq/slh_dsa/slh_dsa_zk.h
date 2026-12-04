@@ -253,11 +253,10 @@ class SlhDsaZk {
     parts.reserve(step_parts());
     strides.reserve(step_parts());
     for (size_t p = 0; p < step_parts(); ++p) {
-      const Kind kind = part_kind(p);
       parts.push_back(&step(p));
-      // Checkpoint large packed WOTS chunks (15 Frobenius base-field layers)
-      // to keep peak RAM low; keep small General/Merkle parts at stride 1.
-      strides.push_back(kind == kWots ? 6 : 1);
+      // All layers are 100% 1-bit packed (~1.2-1.8 MB/layer on WOTS), so
+      // stride 1 avoids re-evaluation with minimal memory overhead.
+      strides.push_back(1);
     }
     lay_ = std::make_unique<ZkMultiLayout<Field>>(parts, strides);
     extra_ = constraints(plan, pt, *lay_);
@@ -425,7 +424,7 @@ class SlhDsaZk {
   // PQ_CIRCUIT_CACHE (circuits/tests/pq/circuit_cache.h; not upstream).
   static std::unique_ptr<Circuit<Field>> stored_circuit(size_t nc, bool one) {
     const Field f;
-    const std::string key = std::string(one ? "slh_step1_v2" : "slh_step_v2") +
+    const std::string key = std::string(one ? "slh_step1_v3" : "slh_step_v3") +
                             "_n" + std::to_string(P::n) + "_nc" +
                             std::to_string(nc);
     return cached_circuit(f, key, [nc, one] {
@@ -445,13 +444,15 @@ class SlhDsaZk {
     Q.private_input();
     typename CircuitT::Private w;
     w.input(lc);
-    // All private inputs lie in GF(2^16) (verified in-circuit by Frobenius
-    // unpacking or output bit packing).
     Q.begin_full_field();
     step.assert_step(u, w);
     auto c = Q.mkcircuit(nc);
-    check(c->npub_in == LayT::npub && c->ninputs == LayT::npub + LayT::npriv,
+    check(c->npub_in == LayT::npub &&
+              c->ninputs == LayT::npub + LayT::npriv_bits,
           "specialized step input layout");
+    c->gf16_packed_witness = true;
+    c->npriv_words = LayT::npriv;
+    circuit_id(c->id, *c, f);
     return c;
   }
 
@@ -468,7 +469,7 @@ class SlhDsaZk {
                                                              size_t nc) {
     if (kind == kGeneral) return stored_circuit(nc, /*one=*/false);
     const Field f;
-    const char* tag = (kind == kWots) ? "slh_wots_v2" : "slh_merkle_v2";
+    const char* tag = (kind == kWots) ? "slh_wots_v3" : "slh_merkle_v3";
     const std::string key =
         std::string(tag) + "_n" + std::to_string(P::n) + "_nc" + std::to_string(nc);
     return cached_circuit(f, key, [kind, nc] {
@@ -577,37 +578,38 @@ class SlhDsaZk {
     check(i == LW::npub, "wots public input count");
     if (public_only) return;
 
-    const auto& B = f_.base_field();
-    std::vector<typename Field::BaseField::Elt> sbuf(nc);
-    auto write_word = [&](size_t wire, auto u16_fn) {
-      for (size_t c = 0; c < nc; ++c) {
-        sbuf[c] = B.of_scalar(u16_fn(copies[ids[c]]));
+    auto write_word_bits = [&](size_t& wire, auto u16_fn) {
+      for (size_t b = 0; b < 16; ++b) {
+        write_wire(wire++, [b, u16_fn](const Copy& cp) {
+          return (u16_fn(cp) >> b) & 1u;
+        });
       }
-      w.set_base(wire, sbuf.data());
     };
     for (size_t t = 0; t < 4; ++t) {
-      write_word(i++, [t](const Copy& cp) {
+      write_word_bits(i, [t](const Copy& cp) {
         return effective_word(cp, P::n + 8 + 2 * t);
       });
     }
-    write_word(i++, [](const Copy& cp) { return effective_word(cp, P::n + 22); });
+    write_word_bits(i, [](const Copy& cp) {
+      return effective_word(cp, P::n + 22);
+    });
     for (size_t t = 0; t < LW::kNWords; ++t) {
-      write_word(i++, [t](const Copy& cp) {
+      write_word_bits(i, [t](const Copy& cp) {
         return static_cast<uint16_t>(cp.block[L::window + 2 * t] |
                                      (uint16_t(cp.block[L::window + 2 * t + 1])
                                       << 8));
       });
     }
-    write_word(i++, [](const Copy& cp) { return uint16_t(cp.digit); });
-    write_word(i++, [](const Copy& cp) { return uint16_t(cp.acc_in); });
-    write_word(i++, [](const Copy& cp) { return uint16_t(cp.acc_out); });
+    write_word_bits(i, [](const Copy& cp) { return uint16_t(cp.digit); });
+    write_word_bits(i, [](const Copy& cp) { return uint16_t(cp.acc_in); });
+    write_word_bits(i, [](const Copy& cp) { return uint16_t(cp.acc_out); });
     for (size_t t = 0; t < LW::kNWords; ++t) {
-      write_word(i++, [t](const Copy& cp) {
+      write_word_bits(i, [t](const Copy& cp) {
         return static_cast<uint16_t>(cp.r[2 * t] |
                                      (uint16_t(cp.r[2 * t + 1]) << 8));
       });
     }
-    check(i == LW::npub + LW::npriv, "wots private input count");
+    check(i == LW::npub + LW::npriv_bits, "wots private input count");
   }
 
   void fill_part_merkle(const std::vector<Copy>& copies, const uint32_t* ids,
@@ -642,47 +644,48 @@ class SlhDsaZk {
     check(i == LM::npub, "merkle public input count");
     if (public_only) return;
 
-    const auto& B = f_.base_field();
-    std::vector<typename Field::BaseField::Elt> sbuf(nc);
-    auto write_word = [&](size_t wire, auto u16_fn) {
-      for (size_t c = 0; c < nc; ++c) {
-        sbuf[c] = B.of_scalar(u16_fn(copies[ids[c]]));
+    auto write_word_bits = [&](size_t& wire, auto u16_fn) {
+      for (size_t b = 0; b < 16; ++b) {
+        write_wire(wire++, [b, u16_fn](const Copy& cp) {
+          return (u16_fn(cp) >> b) & 1u;
+        });
       }
-      w.set_base(wire, sbuf.data());
     };
     for (size_t t = 0; t < 4; ++t) {
-      write_word(i++, [t](const Copy& cp) {
+      write_word_bits(i, [t](const Copy& cp) {
         return effective_word(cp, P::n + 8 + 2 * t);
       });
     }
-    write_word(i++, [](const Copy& cp) { return effective_word(cp, P::n + 22); });
+    write_word_bits(i, [](const Copy& cp) {
+      return effective_word(cp, P::n + 22);
+    });
     for (size_t t = 0; t < 2; ++t) {
-      write_word(i++, [t](const Copy& cp) {
+      write_word_bits(i, [t](const Copy& cp) {
         return effective_word(cp, P::n + 28 + 2 * t);
       });
     }
     for (size_t t = 0; t < LM::kNWords; ++t) {
-      write_word(i++, [t](const Copy& cp) {
+      write_word_bits(i, [t](const Copy& cp) {
         return static_cast<uint16_t>(cp.block[L::window + 2 * t] |
                                      (uint16_t(cp.block[L::window + 2 * t + 1])
                                       << 8));
       });
     }
     for (size_t t = 0; t < LM::kNWords; ++t) {
-      write_word(i++, [t](const Copy& cp) {
+      write_word_bits(i, [t](const Copy& cp) {
         const size_t off = L::window + P::n + 2 * t;
         return static_cast<uint16_t>(cp.block[off] |
                                      (uint16_t(cp.block[off + 1]) << 8));
       });
     }
-    write_wire(i++, [](const Copy& cp) { return cp.swap; });
+    write_word_bits(i, [](const Copy& cp) { return uint16_t(cp.swap ? 1 : 0); });
     for (size_t t = 0; t < LM::kNWords; ++t) {
-      write_word(i++, [t](const Copy& cp) {
+      write_word_bits(i, [t](const Copy& cp) {
         return static_cast<uint16_t>(cp.r[2 * t] |
                                      (uint16_t(cp.r[2 * t + 1]) << 8));
       });
     }
-    check(i == LM::npub + LM::npriv, "merkle private input count");
+    check(i == LM::npub + LM::npriv_bits, "merkle private input count");
   }
 
   // Fills one PackedLayer part wire-major (sequential 64-bit word writes per
@@ -849,7 +852,9 @@ class SlhDsaZk {
       const size_t part = first_part(k) + loc / kStepChunk;
       const size_t copy = loc % kStepChunk;
       auto idx_of = [&](size_t npub, size_t priv) -> uint32_t {
-        const size_t id = lay.index(part, npub + priv, copy);
+        const size_t id = (k == kGeneral)
+                              ? lay.index(part, npub + priv, copy)
+                              : lay.index_packed(part, priv, copy);
         check(id <= UINT32_MAX, "witness index overflow");
         return static_cast<uint32_t>(id);
       };
@@ -996,19 +1001,18 @@ class SlhDsaZk {
       const size_t loc = pt.local[c];
       const size_t part = first_part(k) + loc / kStepChunk;
       const size_t copy = loc % kStepChunk;
-      const size_t npub = (k == kWots) ? LW::npub : LM::npub;
       const size_t tree_off = (k == kWots) ? LW::tree : LM::tree;
       const size_t leaf_off = (k == kWots) ? LW::leaf : LM::leaf;
       for (size_t t = 0; t < 4; ++t) {
         seed_adrs_const(c, P::n + 8 + 2 * t,
-                        static_cast<uint32_t>(lay.index(part, npub + tree_off + t, copy)));
+                        static_cast<uint32_t>(lay.index_packed(part, tree_off + t, copy)));
       }
       seed_adrs_const(c, P::n + 22,
-                      static_cast<uint32_t>(lay.index(part, npub + leaf_off, copy)));
+                      static_cast<uint32_t>(lay.index_packed(part, leaf_off, copy)));
       if (k == kMerkle) {
         for (size_t t = 0; t < 2; ++t) {
           seed_adrs_const(c, P::n + 28 + 2 * t,
-                          static_cast<uint32_t>(lay.index(part, npub + LM::tidx + t, copy)));
+                          static_cast<uint32_t>(lay.index_packed(part, LM::tidx + t, copy)));
         }
       }
     }

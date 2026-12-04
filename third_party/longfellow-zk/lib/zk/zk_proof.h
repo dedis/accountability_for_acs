@@ -68,9 +68,12 @@ struct ZkProof {
   static LigeroParam<Field> make_param(const Circuit<Field> &c, size_t rate,
                                        size_t req) {
     LigeroParam<Field> p(
-        ZkCommon<Field>::num_witness(c) + ZkCommon<Field>::pad_size(c), c.nl,
-        rate, req, typename LigeroParam<Field>::DigestBytes{Crypto::kDigestSize});
-    if (c.subfield_boundary >= c.npub_in) {
+        ZkCommon<Field>::num_witness(c) + ZkCommon<Field>::pad_size(c),
+        ZkCommon<Field>::num_lqc(c), rate, req,
+        typename LigeroParam<Field>::DigestBytes{Crypto::kDigestSize});
+    if (c.gf16_packed_witness) {
+      p.hash_subfield_rows(ZkCommon<Field>::num_witness(c));
+    } else if (c.subfield_boundary >= c.npub_in) {
       p.hash_subfield_rows((c.subfield_boundary - c.npub_in) * c.nc);
     }
     return p;
@@ -79,10 +82,12 @@ struct ZkProof {
   static LigeroParam<Field> make_param(const Circuit<Field> &c, size_t rate,
                                        size_t req, size_t block_enc) {
     LigeroParam<Field> p(
-        ZkCommon<Field>::num_witness(c) + ZkCommon<Field>::pad_size(c), c.nl,
-        rate, req, block_enc,
+        ZkCommon<Field>::num_witness(c) + ZkCommon<Field>::pad_size(c),
+        ZkCommon<Field>::num_lqc(c), rate, req, block_enc,
         typename LigeroParam<Field>::DigestBytes{Crypto::kDigestSize});
-    if (c.subfield_boundary >= c.npub_in) {
+    if (c.gf16_packed_witness) {
+      p.hash_subfield_rows(ZkCommon<Field>::num_witness(c));
+    } else if (c.subfield_boundary >= c.npub_in) {
       p.hash_subfield_rows((c.subfield_boundary - c.npub_in) * c.nc);
     }
     return p;
@@ -170,6 +175,9 @@ struct ZkProof {
       }
       write_elt(pr.l[i].wc[0], buf, F);
       write_elt(pr.l[i].wc[1], buf, F);
+    }
+    if (circ.gf16_packed_witness) {
+      for (size_t j = 0; j < 16; ++j) write_elt(pr.s_hat[j], buf, F);
     }
   }
 
@@ -303,6 +311,14 @@ struct ZkProof {
         } else {
           return false;
         }
+      }
+    }
+    if (circ.gf16_packed_witness) {
+      if (!buf.have(16 * Field::kBytes)) return false;
+      for (size_t j = 0; j < 16; ++j) {
+        auto v = read_elt(buf, F);
+        if (!v) return false;
+        pr.s_hat[j] = v.value();
       }
     }
     return true;

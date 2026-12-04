@@ -155,8 +155,8 @@ class VerifierLayers {
 
       // bind QUAD[g|r,l] to the alpha-combination of the
       // two G values GR, GL
-      auto EQUAD = clr->quad->bind_g(cl->logv, cl->g[0], cl->g[1],
-                                     challenge->alpha, challenge->beta, F);
+      auto EQUAD = clr->bind_g(cl->logv, cl->g[0], cl->g[1], challenge->alpha,
+                               challenge->beta, F);
 
       // bind QUAD[G|r,l] to R, L
       proofs::check(clr->logw <= Proof<Field>::kMaxBindings,

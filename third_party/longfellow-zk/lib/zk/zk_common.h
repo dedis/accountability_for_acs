@@ -16,9 +16,12 @@
 #define PRIVACY_PROOFS_ZK_LIB_ZK_ZK_COMMON_H_
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <type_traits>
 #include <vector>
+
+#include "algebra/base_coordinates.h"
 
 #include "arrays/dense.h"
 #include "arrays/eq.h"
@@ -134,14 +137,37 @@ class ZkCommon {
 
   // Number of committed private inputs over all copies.
   static size_t num_witness(const Circuit<Field>& circuit) {
+    if (circuit.gf16_packed_witness) {
+      return circuit.npriv_words * circuit.nc;
+    }
     return (circuit.ninputs - circuit.npub_in) * circuit.nc;
   }
 
+  // Index of packed GF(2^16) word W of copy C when gf16_packed_witness is set.
+  static size_t packed_witness_index(const Circuit<Field>& circuit, size_t w,
+                                     size_t c) {
+    check(circuit.gf16_packed_witness && w < circuit.npriv_words &&
+              c < circuit.nc,
+          "packed_witness_index out of range");
+    return w * circuit.nc + c;
+  }
+
+  // Number of Ligero quadratic constraints for CIRCUIT (not upstream).
+  static size_t num_lqc(const Circuit<Field>& circuit) {
+    return circuit.nl + (circuit.gf16_packed_witness ? 15 : 0);
+  }
+
+  // Number of linear constraint rows emitted by verifier_constraints() for
+  // CIRCUIT (not upstream).
+  static size_t num_rows(const Circuit<Field>& circuit) {
+    return circuit.nl + 1 + (circuit.gf16_packed_witness ? 16 : 0);
+  }
+
   // Number of terms that verifier_constraints() appends to A: the sumcheck
-  // constraint of each layer and the two pad terms of the input binding (not
+  // constraint of each layer and the pad terms of the input binding (not
   // upstream). Callers reserve A with it.
   static size_t num_terms(const Circuit<Field>& circuit) {
-    size_t n = 2;
+    size_t n = 2 + (circuit.gf16_packed_witness ? 32 : 0);
     for (size_t ly = 0; ly < circuit.nl; ++ly) {
       PadLayout pl(circuit.logc, circuit.l[ly].logw);
       // Layer 0 has no terms for CLAIM_PAD[layer - 1].
@@ -150,11 +176,7 @@ class ZkCommon {
     return n;
   }
 
-  // pi: witness index for first pad element in a larger commitment.
-  // ROW receives the witness terms of the input binding as a product row
-  // (not upstream): coefficient (eq0[i] + alpha eq1[i]) * EQ[Q, c] for
-  // private input i of copy c. FIRST: witness index of the first private
-  // input of CIRCUIT in a larger commitment (zk/zk_multi.h).
+  // Single-row wrapper preserving existing callers (unpacked circuits).
   template <class Pub, class Crypto = DefaultCrypto>
   static size_t verifier_constraints(
       const Circuit<Field>& circuit, const Pub& pub,
@@ -162,6 +184,27 @@ class ZkCommon {
       std::vector<Llc>& a, std::vector<typename Field::Elt>& b,
       LigeroProductRow<Field>& row, TranscriptT<Crypto>& tsv, size_t pi,
       const Field& F, size_t first = 0) {
+    check(!circuit.gf16_packed_witness,
+          "gf16_packed_witness requires multi-row verifier_constraints");
+    std::vector<LigeroProductRow<Field>> rows;
+    const size_t ci = verifier_constraints(circuit, pub, proof, aux, a, b, rows,
+                                           tsv, pi, F, first);
+    check(rows.size() == 1, "expected 1 product row");
+    row = std::move(rows[0]);
+    return ci;
+  }
+
+  // Multi-row verifier_constraints supporting gf16_packed_witness (not
+  // upstream). On the prover, pass OUT_PROOF and PAD so S_hat[0..15] are
+  // computed from PUB (all inputs, including private bits) and blinded.
+  template <class Pub, class Crypto = DefaultCrypto>
+  static size_t verifier_constraints(
+      const Circuit<Field>& circuit, const Pub& pub,
+      const Proof<Field>& proof, const ProofAux<Field>* aux,
+      std::vector<Llc>& a, std::vector<typename Field::Elt>& b,
+      std::vector<LigeroProductRow<Field>>& rows, TranscriptT<Crypto>& tsv,
+      size_t pi, const Field& F, size_t first = 0,
+      Proof<Field>* out_proof = nullptr, const Proof<Field>* pad = nullptr) {
     const size_t ninp = circuit.ninputs, npub = circuit.npub_in;
 
     Challenge<Field> ch(circuit.nl);
@@ -253,7 +296,7 @@ class ZkCommon {
     Elt got = F.addf(plr->wc[0], F.mulf(alpha, plr->wc[1]));
 
     ci = input_constraint(cla, circuit, pub, npub, ninp, pi, got, alpha, a, b,
-                          row, ci, F, first);
+                          rows, tsv, proof, out_proof, pad, ci, F, first);
     check(a.size() - a0 == num_terms(circuit), "num_terms is wrong");
     return ci;
   }
@@ -283,6 +326,9 @@ class ZkCommon {
       tss.write(&plr.wc[0], 1, 2);
     }
     tsv.elt(F);  // alpha of the input binding
+    if (circuit.gf16_packed_witness) {
+      tsv.write(proof.s_hat.data(), 1, 16, F);
+    }
   }
 
   // Returns the size of the proof pad for circuit C.
@@ -292,6 +338,7 @@ class ZkCommon {
       PadLayout pl(C.logc, C.l[i].logw);
       sz += pl.layer_size();
     }
+    if (C.gf16_packed_witness) sz += 31;  // h[0..15] + q[1..15]
     return sz;
   }
 
@@ -306,6 +353,12 @@ class ZkCommon {
       lqc[i].y = pi + pl.claim_pad(1);
       lqc[i].z = pi + pl.claim_pad(2);
       pi += pl.layer_size();
+    }
+    if (C.gf16_packed_witness) {
+      // Horner squaring constraints: h[j] * h[j] = q[j] for j = 1..15.
+      for (size_t j = 1; j < 16; ++j) {
+        lqc[C.nl + (j - 1)] = {pi + j, pi + j, pi + 15 + j};
+      }
     }
   }
 
@@ -346,6 +399,20 @@ class ZkCommon {
       }
       // Commit to product of pads for product proof.
       out.push_back(F.mulf(pad.l[i].wc[0], pad.l[i].wc[1]));
+    }
+    if (c.gf16_packed_witness) {
+      // 16 uniform blinds p[0..15] stored in pad.s_hat; commit h[0..15] and
+      // q[1..15] where q[j] = h[j]^2 and h[j-1] = q[j] + p[j-1], so
+      // h[0] = sum_{j=0}^{15} p[j]^{2^j} and p[j] = h[j] + q[j+1].
+      for (size_t j = 0; j < 16; ++j) pad.s_hat[j] = rng.elt(F);
+      Elt h[16], q[16];
+      h[15] = pad.s_hat[15];
+      for (size_t j = 15; j >= 1; --j) {
+        q[j] = F.mulf(h[j], h[j]);
+        h[j - 1] = F.addf(q[j], pad.s_hat[j - 1]);
+      }
+      for (size_t j = 0; j < 16; ++j) out.push_back(h[j]);
+      for (size_t j = 1; j < 16; ++j) out.push_back(q[j]);
     }
   }
 
@@ -649,6 +716,64 @@ class ZkCommon {
     }
   };
 
+  // Computes x^{2^{Field::kBits - 15}} = x^{2^{-15}} in characteristic 2.
+  static Elt frob_inv15(Elt x, const Field& F) {
+    static_assert(Field::kCharacteristicTwo, "requires char 2");
+    static_assert(Field::kBits > 15, "field too small");
+    for (size_t s = 0; s < Field::kBits - 15; ++s) x = F.mulf(x, x);
+    return x;
+  }
+
+  // Returns M_inv_shifted[k][j] = (M_inv[k][j])^{2^{-j}} where M[j][k] =
+  // beta(k)^{2^j} is the 16x16 GF(2^16) Moore matrix.
+  static std::array<std::array<Elt, 16>, 16> gf16_moore_inv_shifted(
+      const Field& F) {
+    static_assert(Field::kCharacteristicTwo, "requires char 2");
+    check(Field::kSubFieldBits == 16, "requires GF(2^16) subfield");
+    std::array<std::array<Elt, 16>, 16> M{};
+    std::array<std::array<Elt, 16>, 16> inv{};
+    for (size_t k = 0; k < 16; ++k) M[0][k] = F.beta(k);
+    for (size_t j = 1; j < 16; ++j) {
+      for (size_t k = 0; k < 16; ++k) {
+        M[j][k] = F.mulf(M[j - 1][k], M[j - 1][k]);
+      }
+    }
+    for (size_t i = 0; i < 16; ++i) {
+      for (size_t j = 0; j < 16; ++j) inv[i][j] = (i == j) ? F.one() : F.zero();
+    }
+    for (size_t col = 0; col < 16; ++col) {
+      size_t piv = col;
+      while (piv < 16 && M[piv][col] == F.zero()) ++piv;
+      check(piv < 16, "GF(2^16) Moore matrix singular");
+      if (piv != col) {
+        std::swap(M[piv], M[col]);
+        std::swap(inv[piv], inv[col]);
+      }
+      const Elt scale = F.invertf(M[col][col]);
+      for (size_t c = 0; c < 16; ++c) {
+        F.mul(M[col][c], scale);
+        F.mul(inv[col][c], scale);
+      }
+      for (size_t r = 0; r < 16; ++r) {
+        if (r == col || M[r][col] == F.zero()) continue;
+        const Elt factor = M[r][col];
+        for (size_t c = 0; c < 16; ++c) {
+          F.sub(M[r][c], F.mulf(factor, M[col][c]));
+          F.sub(inv[r][c], F.mulf(factor, inv[col][c]));
+        }
+      }
+    }
+    // Every entry of inv lies in GF(2^16), so x^{2^{-j}} = x^{2^{16 - j}}.
+    for (size_t k = 0; k < 16; ++k) {
+      for (size_t j = 1; j < 16; ++j) {
+        Elt x = inv[k][j];
+        for (size_t s = 0; s < 16 - j; ++s) x = F.mulf(x, x);
+        inv[k][j] = x;
+      }
+    }
+    return inv;
+  }
+
   // binding(inputs, R) = binding(pub_inputs, R_p) + binding(witness, R_w)
   // This method explicitly computes the public binding, and then adds the
   // constraints that
@@ -656,27 +781,28 @@ class ZkCommon {
   //
   // With copies, the binding also sums over the copies, weighted by
   // EQ[Q, c] for the copy bindings Q of the last layer (not upstream).
-  template <class Pub>
+  // When circuit.gf16_packed_witness is true (characteristic 2, GF(2^16)
+  // subfield), opens the bit-level binding against the 16x-packed GF(2^16)
+  // witnesses via 16 Frobenius-conjugate product rows and blinded S_hat[0..15].
+  template <class Pub, class Crypto>
   static size_t input_constraint(const Claims& cla,
                                  const Circuit<Field>& circuit,
                                  const Pub& pub, size_t pub_inputs,
                                  size_t num_inputs, size_t pi, Elt got,
                                  Elt alpha, std::vector<Llc>& a,
                                  std::vector<Elt>& b,
-                                 LigeroProductRow<Field>& row, size_t ci,
+                                 std::vector<LigeroProductRow<Field>>& rows,
+                                 TranscriptT<Crypto>& tsv,
+                                 const Proof<Field>& proof,
+                                 Proof<Field>* out_proof,
+                                 const Proof<Field>* pad, size_t ci,
                                  const Field& F, size_t first) {
     const corner_t nc = circuit.nc;
     Eqs<Field> eqc(circuit.logc, nc, cla.q, F);
     Eqs<Field> eq0(cla.logv, num_inputs, cla.g[0], F);
     Eqs<Field> eq1(cla.logv, num_inputs, cla.g[1], F);
     Elt pub_binding = F.zero();
-    // Witness i of copy c is at FIRST + (i - pub_inputs) * nc + c
-    // (witness_index).
-    row.c = ci;
-    row.first = first;
-    row.u.resize(num_inputs - pub_inputs);
-    row.v.resize(nc);
-    for (corner_t c = 0; c < nc; ++c) row.v[c] = eqc.at(c);
+    std::vector<Elt> priv_u(num_inputs - pub_inputs);
     for (index_t i = 0; i < num_inputs; ++i) {
       Elt b_i = F.addf(eq0.at(i), F.mulf(alpha, eq1.at(i)));
       if (i < pub_inputs) {
@@ -708,30 +834,161 @@ class ZkCommon {
         }
         F.add(pub_binding, F.mulf(b_i, wi));
       } else {
-        row.u[i - pub_inputs] = b_i;
+        priv_u[i - pub_inputs] = b_i;
       }
     }
 
-    // We view the input constraints as being at fake layer
-    // one past the last real layer.  The alternative of
-    // considering the input as part of the last real layer
-    // yields code that looks even more convoluted.
     PadLayout pl(/*logc=*/0, /*logw=*/0);
-
-    // This paranoid assertion holds unless the circuit has zero
-    // layers, which is not guaranteed by this function alone.
     check(pi >= pl.ovp_first(), "pi >= pl.ovp_first()");
+    const size_t claim_pad_m1 = pi - pl.ovp_first();
 
-    size_t claim_pad_m1 = pi - pl.ovp_first();
-    a.push_back(Llc{ci, claim_pad_m1 + 0, F.mone()});
-    a.push_back(Llc{ci, claim_pad_m1 + 1, F.negf(alpha)});
-    b.push_back(F.subf(got, pub_binding));
-    return ++ci;
+    if (!circuit.gf16_packed_witness) {
+      LigeroProductRow<Field> row;
+      row.c = ci;
+      row.first = first;
+      row.u = std::move(priv_u);
+      row.v.resize(nc);
+      for (corner_t c = 0; c < nc; ++c) row.v[c] = eqc.at(c);
+      rows.push_back(std::move(row));
+      a.push_back(Llc{ci, claim_pad_m1 + 0, F.mone()});
+      a.push_back(Llc{ci, claim_pad_m1 + 1, F.negf(alpha)});
+      b.push_back(F.subf(got, pub_binding));
+      return ++ci;
+    }
+
+    if constexpr (Field::kCharacteristicTwo) {
+      const size_t npriv = num_inputs - pub_inputs;
+      const size_t nwords = circuit.npriv_words;
+      check(nwords == (npriv + 15) / 16, "npriv_words mismatch");
+      const auto minv = gf16_moore_inv_shifted(F);
+
+      // Step j = 15 down to 0: q_cur = cla.q^{2^{-j}}, u_cur = priv_u^{2^{-j}}.
+      std::vector<Elt> q_cur(circuit.logc);
+      for (size_t i = 0; i < circuit.logc; ++i) {
+        q_cur[i] = frob_inv15(cla.q[i], F);
+      }
+      std::vector<Elt> u_cur(npriv);
+      for (size_t i = 0; i < npriv; ++i) u_cur[i] = frob_inv15(priv_u[i], F);
+
+      std::array<LigeroProductRow<Field>, 16> prows;
+      for (size_t j = 16; j-- > 0;) {
+        prows[j].first = first;
+        prows[j].u.assign(nwords, F.zero());
+        for (size_t w = 0; w < nwords; ++w) {
+          const size_t base = 16 * w;
+          const size_t nb = std::min<size_t>(16, npriv - base);
+          Elt sum = F.zero();
+          for (size_t k = 0; k < nb; ++k) {
+            F.add(sum, F.mulf(u_cur[base + k], minv[k][j]));
+          }
+          prows[j].u[w] = sum;
+        }
+        prows[j].v.resize(nc);
+        if (j == 0) {
+          for (corner_t c = 0; c < nc; ++c) prows[0].v[c] = eqc.at(c);
+        } else {
+          Eqs<Field> eqj(circuit.logc, nc, q_cur.data(), F);
+          for (corner_t c = 0; c < nc; ++c) prows[j].v[c] = eqj.at(c);
+        }
+        if (j > 0) {
+          for (size_t i = 0; i < circuit.logc; ++i) {
+            q_cur[i] = F.mulf(q_cur[i], q_cur[i]);
+          }
+          for (size_t i = 0; i < npriv; ++i) {
+            u_cur[i] = F.mulf(u_cur[i], u_cur[i]);
+          }
+        }
+      }
+
+      if (out_proof != nullptr && pad != nullptr) {
+        // Prover: compute S_j = <u^(j) x v^(j), U> from packed bit inputs.
+        std::vector<uint16_t> packed(nwords * nc, 0);
+        for (size_t w = 0; w < nwords; ++w) {
+          const size_t base = pub_inputs + 16 * w;
+          const size_t nb = std::min<size_t>(16, num_inputs - base);
+          uint16_t* dst = &packed[w * nc];
+          if constexpr (std::is_same_v<Pub, PackedLayer<Field>>) {
+            for (size_t k = 0; k < nb; ++k) {
+              const uint64_t* bw = pub.bits(base + k);
+              check(bw != nullptr, "gf16_packed_witness expects bit inputs");
+              const uint16_t mask = static_cast<uint16_t>(1u << k);
+              for (corner_t c = 0; c < nc; ++c) {
+                if ((bw[c / 64] >> (c % 64)) & 1u) dst[c] |= mask;
+              }
+            }
+          } else {
+            for (size_t k = 0; k < nb; ++k) {
+              const uint16_t mask = static_cast<uint16_t>(1u << k);
+              for (corner_t c = 0; c < nc; ++c) {
+                if (pub.at(nc * (base + k) + c) == F.one()) dst[c] |= mask;
+              }
+            }
+          }
+        }
+        for (size_t j = 0; j < 16; ++j) {
+          Elt sj = F.zero();
+          for (size_t w = 0; w < nwords; ++w) {
+            const uint16_t* pw = &packed[w * nc];
+            Elt inner = F.zero();
+            if constexpr (HasBaseAcc<Field>::value) {
+              auto acc = F.base_acc();
+              for (corner_t c = 0; c < nc; ++c) {
+                if (pw[c] != 0) {
+                  F.mac_base(acc, prows[j].v[c], F.of_scalar(pw[c]).e[0]);
+                }
+              }
+              inner = F.reduce_base(acc);
+            } else {
+              for (corner_t c = 0; c < nc; ++c) {
+                if (pw[c] != 0) {
+                  F.add(inner, F.mulf(prows[j].v[c], F.of_scalar(pw[c])));
+                }
+              }
+            }
+            F.add(sj, F.mulf(prows[j].u[w], inner));
+          }
+          out_proof->s_hat[j] = F.addf(sj, pad->s_hat[j]);
+        }
+      }
+
+      const std::array<Elt, 16>& s_hat =
+          out_proof != nullptr ? out_proof->s_hat : proof.s_hat;
+      tsv.write(s_hat.data(), 1, 16, F);
+
+      // Emit the 16 Frobenius-conjugate product rows:
+      //   S_j + h[j] + q[j+1] = s_hat[j]  (with q[16] = 0).
+      const size_t frob_pi = pi;
+      for (size_t j = 0; j < 16; ++j) {
+        prows[j].c = ci;
+        rows.push_back(std::move(prows[j]));
+        a.push_back(Llc{ci, frob_pi + j, F.one()});
+        if (j < 15) {
+          a.push_back(Llc{ci, frob_pi + 15 + (j + 1), F.one()});
+        }
+        b.push_back(s_hat[j]);
+        ++ci;
+      }
+
+      // Final scalar constraint:
+      //   pad_0 + alpha * pad_1 + h[0] = got + pub_binding + sum_j s_hat[j]^{2^j}.
+      Elt s_hat_frob = s_hat[15];
+      for (size_t j = 15; j-- > 0;) {
+        s_hat_frob = F.addf(F.mulf(s_hat_frob, s_hat_frob), s_hat[j]);
+      }
+      a.push_back(Llc{ci, claim_pad_m1 + 0, F.mone()});
+      a.push_back(Llc{ci, claim_pad_m1 + 1, F.negf(alpha)});
+      a.push_back(Llc{ci, frob_pi + 0, F.one()});
+      b.push_back(F.addf(F.subf(got, pub_binding), s_hat_frob));
+      return ++ci;
+    } else {
+      check(false, "gf16_packed_witness requires characteristic two");
+      return ci;
+    }
   }
 
   static Elt bind_quad(const Layer<Field>* clr, const Claims& cla,
                        const LayerChallenge<Field>* chal, const Field& F) {
-    return clr->quad->bind_gh_all(
+    return clr->bind_gh_all(
         // G
         cla.logv, cla.g[0], cla.g[1], chal->alpha, chal->beta,
         // H

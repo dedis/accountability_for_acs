@@ -113,6 +113,8 @@ class QuadCircuit {
       return konst(k);
     } else if (k == f_.one() || nodes_[op].zero()) {
       return op;
+    } else if (nodes_[op].info.is_opaque) {
+      return linear(k, op);
     } else {
       return push_node(scale(k, op));
     }
@@ -141,26 +143,25 @@ class QuadCircuit {
   }
 
   size_t add(size_t op0, size_t op1) {
-    const auto& n0 = nodes_[op0];
-    const auto& n1 = nodes_[op1];
-
-    if (n0.zero()) {
+    if (nodes_[op0].zero()) {
       return op1;
-    } else if (n1.zero()) {
+    } else if (nodes_[op1].zero()) {
       return op0;
     } else {
+      // Opaque nodes carry a layer post-transform and cannot be merged.
+      if (nodes_[op0].info.is_opaque) {
+        op0 = linear(op0);
+      }
+      if (nodes_[op1].info.is_opaque) {
+        op1 = linear(op1);
+      }
       // If the two addends are of different depth, do not merge
       // them, which is accomplished by multiplying the shallower
       // node by 1 and treating it as a single term of the final
       // sum.
-      //
-      // Like many other "optimizations", this is a heuristic
-      // that may or may not work, but it seems to be uniformly
-      // beneficial or at least not harmful for all our circuits
-      // as of 2023-11-15.
-      if (n0.info.depth < n1.info.depth) {
+      if (nodes_[op0].info.depth < nodes_[op1].info.depth) {
         op0 = linear(op0);
-      } else if (n1.info.depth < n0.info.depth) {
+      } else if (nodes_[op1].info.depth < nodes_[op0].info.depth) {
         op1 = linear(op1);
       }
       return push_node(merge(op0, op1));
@@ -246,6 +247,38 @@ class QuadCircuit {
     output_internal(n, quad_corner_t(wire_id));
   }
 
+  // Records a Keccak theta+rho+pi post-transform at the common layer depth
+  // of OPS[0..1599] and replaces OPS[k] with distinct opaque nodes at that
+  // depth so subsequent layers read the transformed wires without expanding
+  // theta into quad terms (not upstream).
+  void keccak_post(size_t ops[1600]) {
+    size_t d = 1;
+    for (size_t k = 0; k < 1600; ++k) {
+      d = std::max<size_t>(d, nodes_[ops[k]].info.depth);
+    }
+    typename Scheduler<Field>::KeccakPostSpec spec;
+    spec.depth = d;
+    for (size_t k = 0; k < 1600; ++k) {
+      size_t op = ops[k];
+      node n = nodes_[op].zero() ? node(std::vector<term>{}) : [&]() {
+        while (nodes_[op].info.depth < d) {
+          op = linear(op);
+        }
+        return nodes_[op];
+      }();
+      n.info.is_input = false;
+      n.info.is_output = false;
+      n.info.is_assert0 = false;
+      n.info.is_opaque = true;
+      n.info.depth = static_cast<size_t_for_storage>(d);
+      const size_t nid = nodes_.size();
+      nodes_.push_back(std::move(n));
+      ops[k] = nid;
+      spec.ops[k] = nid;
+    }
+    keccak_posts_.push_back(spec);
+  }
+
   std::unique_ptr<Circuit<Field>> mkcircuit(size_t nc) {
     size_t depth_ub = compute_depth_ub();
     fixup_last_layer_assertions(depth_ub);
@@ -253,7 +286,7 @@ class QuadCircuit {
 
     Scheduler<Field> sched(nodes_, f_);
     std::unique_ptr<Circuit<Field>> c =
-        sched.mkcircuit(constants_, depth_ub, nc);
+        sched.mkcircuit(constants_, depth_ub, nc, keccak_posts_);
 
     // re-export the scheduler telemetry
     nwires_ = sched.nwires_;
@@ -370,6 +403,7 @@ class QuadCircuit {
 
   std::vector<node> nodes_;
   PdqHash cse_;
+  std::vector<typename Scheduler<Field>::KeccakPostSpec> keccak_posts_;
 
   size_t kstore(const Elt& k) {
     uint64_t d = elt_hash(k, f_);
@@ -437,6 +471,11 @@ class QuadCircuit {
 
   void compute_needed(size_t depth_ub) {
     nwires_not_needed_ = 0;
+    for (const auto& spec : keccak_posts_) {
+      for (size_t k = 0; k < 1600; ++k) {
+        mark_needed(spec.ops[k], spec.depth + 1);
+      }
+    }
     for (size_t i = nodes_.size(); i-- > 0;) {
       nodeinfo* nfo = &nodes_[i].info;
 

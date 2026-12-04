@@ -157,13 +157,13 @@ struct EvalProver : ProverLayers<Field> {
 
   // eval_layer of W into V (NV wires).
   bool eval(const Quad<Field>& quad, corner_t nv, const Dense<Field>& W,
-            Dense<Field>* V, const Field& F) {
+            Dense<Field>* V, const Field& F, const KeccakPost* kp = nullptr) {
     std::vector<ecorner> terms(quad.size());
     std::vector<size_t> start(nv + 1);
     std::vector<Field::Elt> row(W.n0_);
     PackedLayer out(W.n0_, nv, F);
-    if (!eval_layer(&quad, nv, PackedLayer(W, F), &out, terms, start, row,
-                    F)) {
+    if (!eval_layer(&quad, nv, PackedLayer(W, F), &out, terms, start, row, F,
+                    kp)) {
       return false;
     }
     out.unpack(*V);
@@ -171,9 +171,11 @@ struct EvalProver : ProverLayers<Field> {
   }
 };
 
-// The upstream eval_quad, term by term and copy by copy.
+// The upstream eval_quad, term by term and copy by copy (plus optional
+// KeccakPost linear transform).
 bool reference_eval(const Quad<Field>& quad, Dense<Field>* V,
-                    const Dense<Field>& W, const Field& F) {
+                    const Dense<Field>& W, const Field& F,
+                    const KeccakPost* kp = nullptr) {
   const corner_t n0 = V->n0_;
   V->clear(F);
   for (const auto& ec : quad) {
@@ -183,6 +185,49 @@ bool reference_eval(const Quad<Field>& quad, Dense<Field>* V,
         if (x != F.zero()) return false;
       } else {
         F.add(V->v_[n0 * ec.g + c], F.mulf(ec.v, x));
+      }
+    }
+  }
+  if (kp != nullptr) {
+    static constexpr auto rot = KeccakPost::rot_table();
+    std::vector<Field::Elt> u(1600), b(1600), r(1600), C(5 * 64);
+    for (corner_t c = 0; c < n0; ++c) {
+      for (size_t k = 0; k < 1600; ++k) u[k] = V->v_[n0 * kp->wire[k] + c];
+      for (size_t x = 0; x < 5; ++x) {
+        for (size_t z = 0; z < 64; ++z) {
+          Field::Elt s = u[KeccakPost::idx(x, 0, z)];
+          for (size_t y = 1; y < 5; ++y) F.add(s, u[KeccakPost::idx(x, y, z)]);
+          C[64 * x + z] = s;
+        }
+      }
+      for (size_t x = 0; x < 5; ++x) {
+        const size_t xm1 = (x + 4) % 5, xp1 = (x + 1) % 5;
+        for (size_t z = 0; z < 64; ++z) {
+          const Field::Elt d =
+              F.addf(C[64 * xm1 + z], C[64 * xp1 + ((z + 63) & 63)]);
+          for (size_t y = 0; y < 5; ++y) {
+            b[KeccakPost::idx(x, y, z)] =
+                F.addf(u[KeccakPost::idx(x, y, z)], d);
+          }
+        }
+      }
+      for (size_t x = 0; x < 5; ++x) {
+        for (size_t y = 0; y < 5; ++y) {
+          const size_t sh = rot[x][y];
+          for (size_t z = 0; z < 64; ++z) {
+            r[KeccakPost::idx(x, y, (z + sh) & 63)] =
+                b[KeccakPost::idx(x, y, z)];
+          }
+        }
+      }
+      for (size_t x = 0; x < 5; ++x) {
+        for (size_t y = 0; y < 5; ++y) {
+          const size_t rx = (x + 3 * y) % 5;
+          for (size_t z = 0; z < 64; ++z) {
+            V->v_[n0 * kp->wire[KeccakPost::idx(x, y, z)] + c] =
+                r[KeccakPost::idx(rx, x, z)];
+          }
+        }
       }
     }
   }
@@ -231,8 +276,9 @@ TEST(SlhDsaZk, EvalShortcutsMatchReference) {
     const corner_t nw = ly > 0 ? circuit->l[ly - 1].nw : circuit->nv;
     auto got = std::make_unique<Dense<Field>>(nc, nw);
     Dense<Field> want(nc, nw);
-    ASSERT_TRUE(p.eval(quad, nw, *w, got.get(), F)) << "layer " << ly;
-    ASSERT_TRUE(reference_eval(quad, &want, *w, F)) << "layer " << ly;
+    const KeccakPost* kp = circuit->l[ly].keccak_post.get();
+    ASSERT_TRUE(p.eval(quad, nw, *w, got.get(), F, kp)) << "layer " << ly;
+    ASSERT_TRUE(reference_eval(quad, &want, *w, F, kp)) << "layer " << ly;
     ASSERT_EQ(got->v_, want.v_) << "layer " << ly;
 
     // Wire 0 not one in the last copy: wire 0 is kept in full, so its terms
@@ -242,8 +288,8 @@ TEST(SlhDsaZk, EvalShortcutsMatchReference) {
     other.v_ = w->v_;
     other.v_[nc - 1] = F.of_scalar(3);
     Dense<Field> got2(nc, nw), want2(nc, nw);
-    const bool ok2 = p.eval(quad, nw, other, &got2, F);
-    EXPECT_EQ(ok2, reference_eval(quad, &want2, other, F)) << "layer " << ly;
+    const bool ok2 = p.eval(quad, nw, other, &got2, F, kp);
+    EXPECT_EQ(ok2, reference_eval(quad, &want2, other, F, kp)) << "layer " << ly;
     if (ok2) EXPECT_EQ(got2.v_, want2.v_) << "layer " << ly;
 
     w = std::move(got);
@@ -260,7 +306,10 @@ bool Holds(const Circuit<Field>& c, const Dense<Field>& in, const Field& F) {
   for (size_t ly = c.nl; ly-- > 0;) {
     const corner_t nw = ly > 0 ? c.l[ly - 1].nw : c.nv;
     auto v = std::make_unique<Dense<Field>>(in.n0_, nw);
-    if (!reference_eval(*c.l[ly].quad, v.get(), *w, F)) return false;
+    if (!reference_eval(*c.l[ly].quad, v.get(), *w, F,
+                        c.l[ly].keccak_post.get())) {
+      return false;
+    }
     w = std::move(v);
   }
   for (const auto& x : w->v_) {
@@ -346,6 +395,86 @@ TEST(SlhDsaZk, OneBlockStep) {
     Zk::fill_private(plan.copies[others[c]], g, c, F);
   }
   EXPECT_TRUE(Holds(*c0, g, F));
+}
+
+// KeccakPost factored Keccak-f[1600] matches unfactored keccak_f_1600 bit for
+// bit while cutting total quad terms by >4x, and CircuitWriter/CircuitReader
+// round-trips version-2 circuits (KeccakPost + gf16_packed_witness) with ID
+// verification.
+TEST(SlhDsaZk, KeccakPostAndPackedRoundTrip) {
+  using P = SlhDsaShake192s;
+  using Zk = SlhDsaZk<P, ZkCategory3>;
+  using LC = Logic<Field, CompilerBackend<Field>>;
+  const Field F;
+
+  auto build = [&](bool factored) {
+    QuadCircuit<Field> Q(F);
+    const CompilerBackend<Field> cbk(&Q);
+    const LC lc(&cbk, F);
+    typename LC::v64 A[5][5];
+    for (size_t x = 0; x < 5; ++x) {
+      for (size_t y = 0; y < 5; ++y) A[x][y] = lc.template vpublic_input<64>();
+    }
+    Q.private_input();
+    Q.begin_full_field();
+    Sha3Circuit<LC> sha3(lc);
+    if (factored) {
+      sha3.keccak_f_1600_factored(A);
+    } else {
+      sha3.keccak_f_1600(A);
+    }
+    size_t out = 0;
+    for (size_t x = 0; x < 5; ++x) {
+      for (size_t y = 0; y < 5; ++y) {
+        for (size_t z = 0; z < 64; ++z) Q.output_wire(lc.eval(A[x][y][z]), out++);
+      }
+    }
+    return Q.mkcircuit(2);
+  };
+
+  auto c_ref = build(/*factored=*/false);
+  auto c_opt = build(/*factored=*/true);
+  EXPECT_LT(c_opt->nterms() * 4, c_ref->nterms());
+  size_t kp_layers = 0;
+  for (const auto& ly : c_opt->l) kp_layers += (ly.keccak_post != nullptr);
+  EXPECT_EQ(kp_layers, 23u);
+
+  Dense<Field> in(2, c_ref->ninputs);
+  for (size_t c = 0; c < 2; ++c) {
+    in.v_[2 * 0 + c] = F.one();
+    for (size_t i = 1; i < c_ref->ninputs; ++i) {
+      const bool bit = ((i * 131 + c * 17) & 7) == 0;
+      in.v_[2 * i + c] = bit ? F.one() : F.zero();
+    }
+  }
+  auto eval_all = [&](const Circuit<Field>& circ) {
+    auto w = std::make_unique<Dense<Field>>(in.n0_, in.n1_);
+    w->v_ = in.v_;
+    for (size_t ly = circ.nl; ly-- > 0;) {
+      const corner_t nw = ly > 0 ? circ.l[ly - 1].nw : circ.nv;
+      auto v = std::make_unique<Dense<Field>>(in.n0_, nw);
+      check(reference_eval(*circ.l[ly].quad, v.get(), *w, F,
+                           circ.l[ly].keccak_post.get()),
+            "eval failed");
+      w = std::move(v);
+    }
+    return w;
+  };
+  EXPECT_EQ(eval_all(*c_opt)->v_, eval_all(*c_ref)->v_);
+
+  // Round-trip version-2 Wots circuit (KeccakPost + gf16_packed_witness).
+  auto cw = Zk::make_wots_circuit(17);
+  ASSERT_TRUE(cw->gf16_packed_witness);
+  std::vector<uint8_t> bytes;
+  CircuitWriter<Field> writer(F, GF2_128_2_ID);
+  writer.to_bytes(*cw, bytes);
+  ReadBuffer rb(bytes);
+  CircuitReader<Field> reader(F, GF2_128_2_ID);
+  auto cw2 = reader.from_bytes(rb, /*enforce_circuit_id=*/true);
+  ASSERT_NE(cw2, nullptr);
+  EXPECT_TRUE(cw2->gf16_packed_witness);
+  EXPECT_EQ(cw2->npriv_words, cw->npriv_words);
+  EXPECT_EQ(std::memcmp(cw2->id, cw->id, sizeof(cw->id)), 0);
 }
 #endif
 

@@ -59,9 +59,10 @@ class CircuitReader {
     }
 
     uint8_t version = *buf.next(1);
-    if (version != 1) {
+    if (version != 1 && version != 2) {
       return nullptr;
     }
+    const bool extended = (version == 2);
 
     size_t fid_as_size_t = read_field_id(buf);
     size_t nv = read_size(buf);
@@ -93,6 +94,18 @@ class CircuitReader {
       (*constants)[i] = vv.value();
     }
 
+    bool gf16_packed_witness = false;
+    size_t npriv_words = 0;
+    if (extended) {
+      if (!buf.have(1 + CircuitIO::kBytesPerSizeT)) {
+        return nullptr;
+      }
+      uint8_t pk = *buf.next(1);
+      if (pk > 1) return nullptr;
+      gf16_packed_witness = (pk == 1);
+      npriv_words = read_size(buf);
+    }
+
     auto c = std::make_unique<Circuit<Field>>();
     *c = Circuit<Field>{
         .nv = nv,
@@ -103,6 +116,8 @@ class CircuitReader {
         .ninputs = ninputs,
         .npub_in = npub_in,
         .subfield_boundary = subfield_boundary,
+        .gf16_packed_witness = gf16_packed_witness,
+        .npriv_words = npriv_words,
         .l = {},
         .id = {},
     };
@@ -159,10 +174,27 @@ class CircuitReader {
         prevhl = hl;
         prevhr = hr;
       }
+      std::unique_ptr<const KeccakPost> kp;
+      if (extended) {
+        if (!buf.have(1)) return nullptr;
+        uint8_t has_kp = *buf.next(1);
+        if (has_kp > 1) return nullptr;
+        if (has_kp == 1) {
+          if (!buf.have(1600 * CircuitIO::kBytesPerSizeT)) return nullptr;
+          auto p = std::make_unique<KeccakPost>();
+          for (size_t k = 0; k < 1600; ++k) {
+            size_t w = read_num(buf);
+            if (w >= max_g) return nullptr;
+            p->wire[k] = static_cast<uint32_t>(w);
+          }
+          kp = std::move(p);
+        }
+      }
       c->l.push_back(Layer<Field>{
           .nw = nw,
           .logw = lw,
-          .quad = std::unique_ptr<const Quad<Field>>(std::move(qq))});
+          .quad = std::unique_ptr<const Quad<Field>>(std::move(qq)),
+          .keccak_post = std::move(kp)});
       // The outputs of layer ly become the inputs for layer ly+1.
       // Thus, the new maximum value for g in the next layer is the number of
       // wires in this layer.

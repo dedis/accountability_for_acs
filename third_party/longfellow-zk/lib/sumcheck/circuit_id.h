@@ -62,6 +62,16 @@ void circuit_id(uint8_t id[/*kHashDigestSize*/], const Circuit<Field>& c, const 
       F.to_bytes_field(tmp, ec.v);
       sha.Update(tmp, sizeof(tmp));
     }
+    if (layer.keccak_post != nullptr) {
+      sha.Update8(0x4b45434b504f5354ull);  // "KECKPOST"
+      for (uint32_t w : layer.keccak_post->wire) {
+        sha.Update8(static_cast<uint64_t>(w));
+      }
+    }
+  }
+  if (c.gf16_packed_witness) {
+    sha.Update8(0x474631365041434bull);  // "GF16PACK"
+    sha.Update8(c.npriv_words);
   }
   sha.DigestData(id);
 }

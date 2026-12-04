@@ -58,7 +58,7 @@ class ZkMultiLayout {
             "every input of a part must be in the subfield");
       first_.push_back(nw_);
       nw_ += Common::num_witness(*ci);
-      nq_ += ci->nl;
+      nq_ += Common::num_lqc(*ci);
       nterms_ += Common::num_terms(*ci);
     }
     size_t pad = nw_;
@@ -102,12 +102,17 @@ class ZkMultiLayout {
     return first_[p] + Common::witness_index(*c_[p], i, c);
   }
 
+  // Index of packed GF(2^16) word W of copy C of part P.
+  size_t index_packed(size_t p, size_t w, size_t c) const {
+    return first_[p] + Common::packed_witness_index(*c_[p], w, c);
+  }
+
   // The quadratic constraints of all parts, on their pads.
   std::vector<LigeroQuadraticConstraint> lqc() const {
     std::vector<LigeroQuadraticConstraint> r;
     r.reserve(nq_);
     for (size_t p = 0; p < c_.size(); ++p) {
-      std::vector<LigeroQuadraticConstraint> one(c_[p]->nl);
+      std::vector<LigeroQuadraticConstraint> one(Common::num_lqc(*c_[p]));
       Common::setup_lqc(*c_[p], one, pad_[p]);
       r.insert(r.end(), one.begin(), one.end());
     }
@@ -197,7 +202,7 @@ class ZkMultiProver : public ProverLayers<Field> {
       pad_.emplace_back(lay_.circuit(p).nl);
       Common::fill_pad(lay_.circuit(p), pad_.back(), pads_, rng, f_);
     }
-    const Committed committed{lay_, W, pads_};
+    const Committed committed{lay_, W, pads_, f_};
     lp_ = std::make_unique<LigeroProver<Field, ReedSolomonFactory, Crypto>>(
         zkp.param, /*low_memory=*/true);
     lp_->commit(zkp.com, tp, committed, lay_.num_witness(), lqc_.data(), rsf_,
@@ -221,7 +226,7 @@ class ZkMultiProver : public ProverLayers<Field> {
 
     std::vector<LigeroLinearConstraint<Field>> a;
     std::vector<Elt> b;
-    std::vector<LigeroProductRow<Field>> rows(lay_.parts());
+    std::vector<LigeroProductRow<Field>> rows;
     a.reserve(lay_.nterms());
     size_t ci = 0;
     for (size_t p = 0; p < lay_.parts(); ++p) {
@@ -237,11 +242,12 @@ class ZkMultiProver : public ProverLayers<Field> {
         return false;
       }
       const size_t a0 = a.size();
+      const size_t r0 = rows.size();
       const size_t n = Common::verifier_constraints(
-          c, *W[p], zkp.proof[p], &aux, a, b, rows[p], tsp, lay_.pad(p), f_,
-          lay_.first(p));
+          c, *W[p], zkp.proof[p], &aux, a, b, rows, tsp, lay_.pad(p), f_,
+          lay_.first(p), &zkp.proof[p], &pad_[p]);
       for (size_t k = a0; k < a.size(); ++k) a[k].c += ci;
-      rows[p].c += ci;
+      for (size_t k = r0; k < rows.size(); ++k) rows[k].c += ci;
       ci += n;
     }
     // The extra terms are passed as they are, with their rows after the
@@ -268,12 +274,32 @@ class ZkMultiProver : public ProverLayers<Field> {
     const ZkMultiLayout<Field>& lay;
     const Inputs& w;
     const std::vector<Elt>& pad;
+    const Field& f;
     Elt operator[](size_t j) const {
       if (j >= lay.num_witness()) return pad[j - lay.num_witness()];
       size_t p = lay.parts() - 1;
       while (lay.first(p) > j) --p;
       const Circuit<Field>& c = lay.circuit(p);
-      return w[p]->at(c.npub_in * c.nc + (j - lay.first(p)));
+      const size_t idx = j - lay.first(p);
+      if (!c.gf16_packed_witness) {
+        return w[p]->at(c.npub_in * c.nc + idx);
+      }
+      if constexpr (Field::kCharacteristicTwo) {
+        const size_t word = idx / c.nc;
+        const size_t copy = idx % c.nc;
+        const size_t base = c.npub_in + 16 * word;
+        const size_t nb = std::min<size_t>(16, c.ninputs - base);
+        uint64_t u = 0;
+        for (size_t k = 0; k < nb; ++k) {
+          const uint64_t* bw = w[p]->bits(base + k);
+          check(bw != nullptr, "gf16_packed_witness expects bit inputs");
+          u |= ((bw[copy / 64] >> (copy % 64)) & 1u) << k;
+        }
+        return f.of_scalar(u);
+      } else {
+        check(false, "gf16_packed_witness requires characteristic two");
+        return f.zero();
+      }
     }
   };
 
@@ -334,11 +360,13 @@ class ZkMultiVerifier {
     const LigeroHashT<Crypto> hash_of_A =
         Common::template extra_hash<Crypto>(extra, f_);
     size_t nrows = extra.b.size();
-    for (size_t p = 0; p < lay_.parts(); ++p) nrows += lay_.circuit(p).nl + 1;
+    for (size_t p = 0; p < lay_.parts(); ++p) {
+      nrows += Common::num_rows(lay_.circuit(p));
+    }
 
     std::vector<LigeroLinearConstraint<Field>> A;
     std::vector<Elt> b;
-    std::vector<LigeroProductRow<Field>> rows(lay_.parts());
+    std::vector<LigeroProductRow<Field>> rows;
     A.reserve(lay_.nterms());
     b.reserve(nrows - extra.b.size());
     size_t cn = 0;
@@ -346,11 +374,12 @@ class ZkMultiVerifier {
       const Circuit<Field>& c = lay_.circuit(p);
       Common::initialize_sumcheck_fiat_shamir(tv, c, *pub[p], f_);
       const size_t a0 = A.size();
+      const size_t r0 = rows.size();
       const size_t n = Common::verifier_constraints(
-          c, *pub[p], zk.proof[p], /*aux=*/nullptr, A, b, rows[p], tv,
+          c, *pub[p], zk.proof[p], /*aux=*/nullptr, A, b, rows, tv,
           lay_.pad(p), f_, lay_.first(p));
       for (size_t k = a0; k < A.size(); ++k) A[k].c += cn;
-      rows[p].c += cn;
+      for (size_t k = r0; k < rows.size(); ++k) rows[k].c += cn;
       cn += n;
     }
     const LigeroTermSpan<Field> spans[2] = {
