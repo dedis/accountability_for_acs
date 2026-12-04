@@ -31,6 +31,7 @@
 #include "random/random.h"
 #include "random/transcript.h"
 #include "sumcheck/circuit.h"
+#include "sumcheck/circuit_id.h"
 #include "sumcheck/quad.h"
 #include "sumcheck/transcript_sumcheck.h"
 #include "util/crypto.h"
@@ -424,7 +425,13 @@ class ZkCommon {
                                               const Circuit<Field>& circuit,
                                               const Pub& pub,
                                               const Field& F) {
-    ts.write(circuit.id, sizeof(circuit.id));
+    if constexpr (std::is_same_v<Crypto, DefaultCrypto>) {
+      ts.write(circuit.id, sizeof(circuit.id));
+    } else {
+      uint8_t cid[Crypto::kDigestSize];
+      circuit_id<Field, Crypto>(cid, circuit, F);
+      ts.write(cid, sizeof(cid));
+    }
 
     // Public inputs of every copy, wire by wire (not upstream): a wire that
     // is 0 or 1 in every copy as a byte string of its bits (copy c at bit
@@ -911,16 +918,17 @@ class ZkCommon {
             for (size_t k = 0; k < nb; ++k) {
               const uint64_t* bw = pub.bits(base + k);
               check(bw != nullptr, "gf16_packed_witness expects bit inputs");
-              const uint16_t mask = static_cast<uint16_t>(1u << k);
               for (corner_t c = 0; c < nc; ++c) {
-                if ((bw[c / 64] >> (c % 64)) & 1u) dst[c] |= mask;
+                dst[c] |= static_cast<uint16_t>(
+                    ((bw[c / 64] >> (c % 64)) & 1u) << k);
               }
             }
           } else {
             for (size_t k = 0; k < nb; ++k) {
-              const uint16_t mask = static_cast<uint16_t>(1u << k);
               for (corner_t c = 0; c < nc; ++c) {
-                if (pub.at(nc * (base + k) + c) == F.one()) dst[c] |= mask;
+                dst[c] |= static_cast<uint16_t>(
+                    static_cast<uint16_t>(pub.at(nc * (base + k) + c) == F.one())
+                    << k);
               }
             }
           }
@@ -933,16 +941,12 @@ class ZkCommon {
             if constexpr (HasBaseAcc<Field>::value) {
               auto acc = F.base_acc();
               for (corner_t c = 0; c < nc; ++c) {
-                if (pw[c] != 0) {
-                  F.mac_base(acc, prows[j].v[c], F.of_scalar(pw[c]).e[0]);
-                }
+                F.mac_base(acc, prows[j].v[c], F.of_scalar(pw[c]).e[0]);
               }
               inner = F.reduce_base(acc);
             } else {
               for (corner_t c = 0; c < nc; ++c) {
-                if (pw[c] != 0) {
-                  F.add(inner, F.mulf(prows[j].v[c], F.of_scalar(pw[c])));
-                }
+                F.add(inner, F.mulf(prows[j].v[c], F.of_scalar(pw[c])));
               }
             }
             F.add(sj, F.mulf(prows[j].u[w], inner));

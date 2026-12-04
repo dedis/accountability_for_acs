@@ -74,25 +74,31 @@ class ZkMultiLayout {
   const Circuit<Field>& circuit(size_t p) const { return *c_[p]; }
   // Index of the first private input of part P in the committed vector.
   size_t first(size_t p) const { return first_[p]; }
-  // Index of the first pad element of part P.
-  size_t pad(size_t p) const { return pad_[p]; }
+  // Index of the first pad element of part P under aligned tableau PARAM.
+  size_t pad_base(const LigeroParam<Field>& param) const {
+    const size_t base = param.nsub * param.w;
+    check(base >= nw_, "aligned subfield boundary");
+    return base;
+  }
+  size_t pad(size_t p, const LigeroParam<Field>& param) const {
+    return pad_base(param) + (pad_[p] - nw_);
+  }
   // Committed private inputs of all parts.
   size_t num_witness() const { return nw_; }
-  // Length of the committed vector.
+  // Length of the unaligned committed vector (private inputs + pads).
   size_t size() const { return size_; }
-  // Quadratic constraints: one per layer of every part.
+  // Quadratic constraints: one per layer of every part (plus 15 per packed part).
   size_t nq() const { return nq_; }
 
-  // The Ligero parameters of the committed vector. The witness rows are
-  // hashed by subfield bytes (LigeroParam::nsub): every witness lies in the
-  // subfield (checked by ZkMultiProver::commit), the pads do not.
+  // The Ligero parameters of the committed vector. Private witnesses [0, nw_)
+  // occupy full subfield rows [iw, iw + nsub) with zero padding in
+  // [nw_, nsub * w), so subfield_check covers every private witness; full-field
+  // sumcheck pads start on row iw + nsub.
   template <class Crypto = DefaultCrypto>
   LigeroParam<Field> ligero_param(size_t rate, size_t req) const {
-    LigeroParam<Field> p(
-        size_, nq_, rate, req,
+    return LigeroParam<Field>::aligned_subfield(
+        nw_, size_ - nw_, nq_, rate, req,
         typename LigeroParam<Field>::DigestBytes{Crypto::kDigestSize});
-    p.hash_subfield_rows(nw_);
-    return p;
   }
   // Linear-constraint terms of the sumchecks of all parts.
   size_t nterms() const { return nterms_; }
@@ -107,13 +113,14 @@ class ZkMultiLayout {
     return first_[p] + Common::packed_witness_index(*c_[p], w, c);
   }
 
-  // The quadratic constraints of all parts, on their pads.
-  std::vector<LigeroQuadraticConstraint> lqc() const {
+  // The quadratic constraints of all parts, on their aligned pads.
+  std::vector<LigeroQuadraticConstraint> lqc(
+      const LigeroParam<Field>& param) const {
     std::vector<LigeroQuadraticConstraint> r;
     r.reserve(nq_);
     for (size_t p = 0; p < c_.size(); ++p) {
       std::vector<LigeroQuadraticConstraint> one(Common::num_lqc(*c_[p]));
-      Common::setup_lqc(*c_[p], one, pad_[p]);
+      Common::setup_lqc(*c_[p], one, pad(p, param));
       r.insert(r.end(), one.begin(), one.end());
     }
     return r;
@@ -187,7 +194,7 @@ class ZkMultiProver : public ProverLayers<Field> {
  public:
   ZkMultiProver(const ZkMultiLayout<Field>& lay, const Field& F,
                 const ReedSolomonFactory& rsf)
-      : super(F), lay_(lay), f_(F), rsf_(rsf), lqc_(lay.lqc()) {}
+      : super(F), lay_(lay), f_(F), rsf_(rsf) {}
 
   // Commits to the private inputs of every part (W[p]: all inputs of part
   // P, read in place) and to the pads. W must stay alive until prove().
@@ -202,11 +209,12 @@ class ZkMultiProver : public ProverLayers<Field> {
       pad_.emplace_back(lay_.circuit(p).nl);
       Common::fill_pad(lay_.circuit(p), pad_.back(), pads_, rng, f_);
     }
-    const Committed committed{lay_, W, pads_, f_};
+    pad_base_ = lay_.pad_base(zkp.param);
+    lqc_ = lay_.lqc(zkp.param);
+    const Committed committed{lay_, W, pads_, pad_base_, f_};
     lp_ = std::make_unique<LigeroProver<Field, ReedSolomonFactory, Crypto>>(
         zkp.param, /*low_memory=*/true);
-    lp_->commit(zkp.com, tp, committed, lay_.num_witness(), lqc_.data(), rsf_,
-                rng, f_);
+    lp_->commit(zkp.com, tp, committed, pad_base_, lqc_.data(), rsf_, rng, f_);
     log(INFO, "ZK multi commitment done");
   }
 
@@ -244,8 +252,8 @@ class ZkMultiProver : public ProverLayers<Field> {
       const size_t a0 = a.size();
       const size_t r0 = rows.size();
       const size_t n = Common::verifier_constraints(
-          c, *W[p], zkp.proof[p], &aux, a, b, rows, tsp, lay_.pad(p), f_,
-          lay_.first(p), &zkp.proof[p], &pad_[p]);
+          c, *W[p], zkp.proof[p], &aux, a, b, rows, tsp,
+          lay_.pad(p, zkp.param), f_, lay_.first(p), &zkp.proof[p], &pad_[p]);
       for (size_t k = a0; k < a.size(); ++k) a[k].c += ci;
       for (size_t k = r0; k < rows.size(); ++k) rows[k].c += ci;
       ci += n;
@@ -268,15 +276,17 @@ class ZkMultiProver : public ProverLayers<Field> {
   }
 
  private:
-  // The committed vector: the private inputs of each part, read from its
-  // packed inputs in the layout of Dense, then the pads.
+  // The committed vector: the private inputs of each part, zero-padded to the
+  // end of the last subfield row (pad_base), then the pads.
   struct Committed {
     const ZkMultiLayout<Field>& lay;
     const Inputs& w;
     const std::vector<Elt>& pad;
+    size_t pad_base;
     const Field& f;
     Elt operator[](size_t j) const {
-      if (j >= lay.num_witness()) return pad[j - lay.num_witness()];
+      if (j >= pad_base) return pad[j - pad_base];
+      if (j >= lay.num_witness()) return f.zero();
       size_t p = lay.parts() - 1;
       while (lay.first(p) > j) --p;
       const Circuit<Field>& c = lay.circuit(p);
@@ -315,7 +325,8 @@ class ZkMultiProver : public ProverLayers<Field> {
   const ZkMultiLayout<Field>& lay_;
   const Field& f_;
   const ReedSolomonFactory& rsf_;
-  const std::vector<LigeroQuadraticConstraint> lqc_;
+  size_t pad_base_ = 0;
+  std::vector<LigeroQuadraticConstraint> lqc_;
   std::vector<Proof<Field>> pad_;
   std::vector<Elt> pads_;
   std::unique_ptr<LigeroProver<Field, ReedSolomonFactory, Crypto>> lp_;
@@ -332,7 +343,7 @@ class ZkMultiVerifier {
                   size_t rate, size_t nreq, const Field& F)
       : lay_(lay),
         param_(lay.template ligero_param<Crypto>(rate, nreq)),
-        lqc_(lay.lqc()),
+        lqc_(lay.lqc(param_)),
         rsf_(rsf),
         f_(F) {}
 
@@ -364,6 +375,22 @@ class ZkMultiVerifier {
       nrows += Common::num_rows(lay_.circuit(p));
     }
 
+    // Reject bad subfield openings or Merkle proofs before running expensive
+    // multi-part bind_quad and Frobenius product row construction.
+    {
+      TranscriptT<Crypto> tv_check = tv.clone();
+      for (size_t p = 0; p < lay_.parts(); ++p) {
+        const Circuit<Field>& c = lay_.circuit(p);
+        Common::initialize_sumcheck_fiat_shamir(tv_check, c, *pub[p], f_);
+        Common::replay_sumcheck(c, zk.proof[p], tv_check, f_);
+      }
+      if (!LigeroVerifier<Field, RSFactory, Crypto>::check_openings(
+              param_, zk.com, zk.com_proof, tv_check, nrows, hash_of_A, f_)) {
+        log(INFO, "verifier: openings check failed");
+        return false;
+      }
+    }
+
     std::vector<LigeroLinearConstraint<Field>> A;
     std::vector<Elt> b;
     std::vector<LigeroProductRow<Field>> rows;
@@ -377,7 +404,7 @@ class ZkMultiVerifier {
       const size_t r0 = rows.size();
       const size_t n = Common::verifier_constraints(
           c, *pub[p], zk.proof[p], /*aux=*/nullptr, A, b, rows, tv,
-          lay_.pad(p), f_, lay_.first(p));
+          lay_.pad(p, param_), f_, lay_.first(p));
       for (size_t k = a0; k < A.size(); ++k) A[k].c += cn;
       for (size_t k = r0; k < rows.size(); ++k) rows[k].c += cn;
       cn += n;

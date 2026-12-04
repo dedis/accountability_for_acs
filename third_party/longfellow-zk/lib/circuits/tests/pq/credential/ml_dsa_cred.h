@@ -259,13 +259,12 @@ class KeyVerifyCircuit {
 };
 
 // Proof parameters per NIST category: the field and digests of
-// MlDsaZkHarness, Ligero queries for the larger tableau (the proximity
-// term gives about 0.68 bits per query at rate 4; pq_credential_test
-// checks the bound), and the LWE parameters.
+// MlDsaZkHarness, Ligero queries at rate 8 (pq_credential_test checks the
+// bound), and the LWE parameters.
 template <class Params>
 struct MlDsaCredParams {
   using Z = MlDsaZkDefault<Params>;
-  static constexpr size_t kQueries = Params::K == 8 ? 380 : 285;
+  static constexpr size_t kQueries = Params::K == 8 ? 320 : 200;
   using LP = std::conditional_t<Params::K == 8, LweCategory5, LweCategory3>;
 };
 
@@ -285,7 +284,7 @@ class MlDsaCredential {
   using KV = KeyVerifyCircuit<LC, Field, Params>;
   using Lwec = LweCircuit<LC, LP>;
   using RS = typename MlDsaRs<Field>::Factory;
-  static constexpr size_t kRate = 4;
+  static constexpr size_t kRate = 8;
   static constexpr size_t kQueries = MlDsaCredParams<Params>::kQueries;
   static constexpr size_t kN = ml_dsa::N;
   static constexpr size_t kPolys = Params::K * Params::L;

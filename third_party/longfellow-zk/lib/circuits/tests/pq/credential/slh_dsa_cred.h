@@ -71,10 +71,10 @@
 namespace proofs {
 namespace pq_cred {
 
-// Ligero queries at rate 4 for the credential proofs of a category
+// Ligero queries at rate 8 for the credential proofs of a category
 // (pq_credential_test checks the soundness bounds).
 template <bool kCategory5>
-constexpr size_t kCredQueries = kCategory5 ? 380 : 285;
+constexpr size_t kCredQueries = kCategory5 ? 320 : 200;
 
 template <class P, bool kCft>
 class SlhDsaCredential {
@@ -96,7 +96,7 @@ class SlhDsaCredential {
   using Lwec = LweCircuit<LCQ, LP>;
   using RS = typename slh_dsa::ZkRs<Field>::Factory;
   using RSQ = typename MlDsaRs<FieldQ>::Factory;
-  static constexpr size_t kRate = 4;
+  static constexpr size_t kRate = 8;
   static constexpr size_t kQueries = kCredQueries<kCat5>;
   enum Part : uint32_t { kSponge, kAge, kStep0 };
   static constexpr size_t kStepChunk = 4096;

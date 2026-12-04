@@ -48,10 +48,11 @@ class ZkVerifier {
       : circ_(c),
         n_witness_(ZkCommon<Field>::num_witness(c)),
         param_(ZkProof<Field, Crypto>::make_param(c, rate, nreq)),
-        lqc_(c.nl),
+        pad_base_(ZkProof<Field, Crypto>::pad_start(c, param_)),
+        lqc_(ZkCommon<Field>::num_lqc(c)),
         rsf_(rsf),
         f_(F) {
-    ZkCommon<Field>::setup_lqc(c, lqc_, n_witness_);
+    ZkCommon<Field>::setup_lqc(c, lqc_, pad_base_);
   }
 
   explicit ZkVerifier(const Circuit<Field>& c, const RSFactory& rsf,
@@ -60,10 +61,11 @@ class ZkVerifier {
       : circ_(c),
         n_witness_(ZkCommon<Field>::num_witness(c)),
         param_(ZkProof<Field, Crypto>::make_param(c, rate, nreq, block_enc)),
-        lqc_(c.nl),
+        pad_base_(ZkProof<Field, Crypto>::pad_start(c, param_)),
+        lqc_(ZkCommon<Field>::num_lqc(c)),
         rsf_(rsf),
         f_(F) {
-    ZkCommon<Field>::setup_lqc(c, lqc_, n_witness_);
+    ZkCommon<Field>::setup_lqc(c, lqc_, pad_base_);
   }
 
   static size_t copies(const Dense<Field>& d) { return d.n0_; }
@@ -96,24 +98,35 @@ class ZkVerifier {
       return false;
     }
 
-    ZkCommon<Field>::initialize_sumcheck_fiat_shamir(tv, circ_, pub, f_);
-
     const LigeroHashT<Crypto> hash_of_A =
         extra != nullptr ? ZkCommon<Field>::template extra_hash<Crypto>(*extra, f_)
                          : LigeroHashT<Crypto>{0xde, 0xad, 0xbe, 0xef};
-    const size_t nrows = circ_.nl + 1 + (extra != nullptr ? extra->b.size() : 0);
+    const size_t nrows = ZkCommon<Field>::num_rows(circ_) +
+                         (extra != nullptr ? extra->b.size() : 0);
 
-    // Derive compact sumcheck constraints on the witness (O(num_terms(circ)),
-    // ~few hundred KB; LigeroVerifier::verify checks subfield and Merkle
-    // openings before building LigeroRows or running dot_check).
+    // Reject bad subfield openings or Merkle proofs before running bind_quad.
+    {
+      TranscriptT<Crypto> tv_check = tv.clone();
+      ZkCommon<Field>::initialize_sumcheck_fiat_shamir(tv_check, circ_, pub,
+                                                       f_);
+      ZkCommon<Field>::replay_sumcheck(circ_, zk.proof, tv_check, f_);
+      if (!LigeroVerifier<Field, RSFactory, Crypto>::check_openings(
+              param_, zk.com, zk.com_proof, tv_check, nrows, hash_of_A, f_)) {
+        log(INFO, "verifier: openings check failed");
+        return false;
+      }
+    }
+
+    ZkCommon<Field>::initialize_sumcheck_fiat_shamir(tv, circ_, pub, f_);
+
     using Llc = LigeroLinearConstraint<Field>;
     std::vector<Llc> A;
     std::vector<Elt> b;
+    std::vector<LigeroProductRow<Field>> rows;
     A.reserve(ZkCommon<Field>::num_terms(circ_));
-    b.reserve(circ_.nl + 1);
-    LigeroProductRow<Field> row;
+    b.reserve(ZkCommon<Field>::num_rows(circ_));
     size_t cn = ZkCommon<Field>::verifier_constraints(
-        circ_, pub, zk.proof, /*aux=*/nullptr, A, b, row, tv, n_witness_, f_);
+        circ_, pub, zk.proof, /*aux=*/nullptr, A, b, rows, tv, pad_base_, f_);
     LigeroUnitSpan<Field> units;
     units.row_offset = cn;
     LigeroTermSpan<Field> spans[2] = {{A.data(), A.size(), 0}, {nullptr, 0, 0}};
@@ -131,7 +144,7 @@ class ZkVerifier {
     const char* why = "";
     bool ok = LigeroVerifier<Field, RSFactory, Crypto>::verify(
         &why, param_, zk.com, zk.com_proof, tv, cn, spans, nspans, units,
-        hash_of_A, b.data(), &lqc_[0], rsf_, f_, &row, 1);
+        hash_of_A, b.data(), &lqc_[0], rsf_, f_, rows.data(), rows.size());
 
     log(INFO, "verify done: %s", why);
     return ok;
@@ -141,6 +154,7 @@ class ZkVerifier {
   const Circuit<Field>& circ_;
   const size_t n_witness_;
   const LigeroParam<Field> param_;
+  const size_t pad_base_;
   std::vector<LigeroQuadraticConstraint> lqc_;
   const RSFactory& rsf_;
   const Field& f_;

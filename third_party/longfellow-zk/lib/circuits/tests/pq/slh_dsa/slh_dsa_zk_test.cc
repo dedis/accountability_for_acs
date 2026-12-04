@@ -60,6 +60,9 @@ void ProveAndVerify(const Example& ex) {
 TEST(SlhDsaZk, Shake256s) { ProveAndVerify<SlhDsaShake256s>(Example256s()); }
 #else
 TEST(SlhDsaZk, Shake192s) { ProveAndVerify<SlhDsaShake192s>(Example192s()); }
+// Tests generic Crypto policy pluggability (SHA-256 has 128-bit classical
+// collision resistance, below Category 3; use Shake256Crypto<48/64> for
+// Category 3/5 security).
 TEST(SlhDsaZk, Shake192sSha256Hash) {
   ProveAndVerify<SlhDsaShake192s, ZkCategory3, Sha256Crypto>(Example192s());
 }
@@ -475,6 +478,22 @@ TEST(SlhDsaZk, KeccakPostAndPackedRoundTrip) {
   EXPECT_TRUE(cw2->gf16_packed_witness);
   EXPECT_EQ(cw2->npriv_words, cw->npriv_words);
   EXPECT_EQ(std::memcmp(cw2->id, cw->id, sizeof(cw->id)), 0);
+
+  // CircuitReader rejects duplicate KeccakPost wire indices.
+  for (size_t ly = 0; ly < cw2->nl; ++ly) {
+    if (cw2->l[ly].keccak_post != nullptr) {
+      auto dup = std::make_unique<KeccakPost>(*cw2->l[ly].keccak_post);
+      dup->wire[1] = dup->wire[0];
+      cw2->l[ly].keccak_post = std::move(dup);
+      circuit_id(cw2->id, *cw2, F);
+      std::vector<uint8_t> bad_bytes;
+      writer.to_bytes(*cw2, bad_bytes);
+      ReadBuffer rb_bad(bad_bytes);
+      EXPECT_EQ(reader.from_bytes(rb_bad, /*enforce_circuit_id=*/false),
+                nullptr);
+      break;
+    }
+  }
 }
 #endif
 

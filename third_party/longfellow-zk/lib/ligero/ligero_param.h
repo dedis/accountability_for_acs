@@ -212,6 +212,55 @@ struct LigeroParam {
     sanity();
   }
 
+  // Not upstream: constructs parameters where the first NW_SUB elements occupy
+  // full subfield rows [iw, iw + ceildiv(NW_SUB, w)), with zeros in
+  // [NW_SUB, nsub * w), and the remaining NW_FULL full-field elements (such as
+  // sumcheck pads) start on the next row boundary at index nsub * w.
+  static LigeroParam aligned_subfield(size_t nw_sub, size_t nw_full, size_t nq,
+                                      size_t rateinv, size_t nreq,
+                                      DigestBytes digest_len = {kHashDigestSize},
+                                      size_t fixed_block_enc = 0) {
+    if (fixed_block_enc != 0) {
+      check((fixed_block_enc + 1) >= (2 + rateinv), "block_enc too small");
+      const size_t block = (fixed_block_enc + 1) / (2 + rateinv);
+      check(block >= 2 * nreq, "block_enc too small for nreq");
+      const size_t w = block - nreq;
+      const size_t aligned_sub = ceildiv(nw_sub, w) * w;
+      LigeroParam p(aligned_sub + nw_full, nq, rateinv, nreq, fixed_block_enc,
+                    digest_len);
+      p.hash_subfield_rows(aligned_sub);
+      return p;
+    }
+    constexpr size_t max_lg_size = 32;
+    const size_t subfield_bits = 8 * Field::kSubFieldBytes;
+    size_t min_proof_size = SIZE_MAX;
+    size_t best_block_enc = 0;
+    size_t best_aligned_sub = 0;
+    for (size_t e = 1; e <= (size_t(1) << 28); e *= 2) {
+      if (subfield_bits <= max_lg_size && e >= (size_t(1) << subfield_bits)) {
+        break;
+      }
+      if ((e + 1) < (2 + rateinv)) continue;
+      const size_t block = (e + 1) / (2 + rateinv);
+      if (block < 2 * nreq) continue;
+      const size_t w = block - nreq;
+      const size_t aligned_sub = ceildiv(nw_sub, w) * w;
+      LigeroParam probe(aligned_sub + nw_full, nq, rateinv, nreq, digest_len,
+                        /*probe_tag=*/true);
+      const size_t sz = probe.layout(e);
+      if (sz < min_proof_size) {
+        min_proof_size = sz;
+        best_block_enc = e;
+        best_aligned_sub = aligned_sub;
+      }
+    }
+    check(min_proof_size < SIZE_MAX, "statement too large for the tableau");
+    LigeroParam p(best_aligned_sub + nw_full, nq, rateinv, nreq,
+                  best_block_enc, digest_len);
+    p.hash_subfield_rows(best_aligned_sub);
+    return p;
+  }
+
   // Return an estimate of the proof size.
   //
   // This function is kind of a hack in that it breaks abstraction
@@ -334,6 +383,16 @@ struct LigeroParam {
   }
 
  private:
+  // Private uninitialized probe constructor for aligned_subfield().
+  LigeroParam(size_t nw, size_t nq, size_t rateinv, size_t nreq,
+              DigestBytes digest_len, bool /*probe_tag*/)
+      : nw(nw),
+        nq(nq),
+        rateinv(rateinv),
+        nreq(nreq),
+        r(nreq),
+        digest_bytes(digest_len.n) {}
+
   void sanity() {
     proofs::check(block_enc > block, "block_enc > block");
     ildt = 0;

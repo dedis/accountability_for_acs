@@ -104,6 +104,11 @@ class CircuitReader {
       if (pk > 1) return nullptr;
       gf16_packed_witness = (pk == 1);
       npriv_words = read_size(buf);
+      if (gf16_packed_witness) {
+        if (npriv_words != (ninputs - npub_in + 15) / 16) return nullptr;
+      } else if (npriv_words != 0) {
+        return nullptr;
+      }
     }
 
     auto c = std::make_unique<Circuit<Field>>();
@@ -182,9 +187,11 @@ class CircuitReader {
         if (has_kp == 1) {
           if (!buf.have(1600 * CircuitIO::kBytesPerSizeT)) return nullptr;
           auto p = std::make_unique<KeccakPost>();
+          std::vector<uint8_t> seen(max_g, 0);
           for (size_t k = 0; k < 1600; ++k) {
             size_t w = read_num(buf);
-            if (w >= max_g) return nullptr;
+            if (w >= max_g || seen[w]) return nullptr;
+            seen[w] = 1;
             p->wire[k] = static_cast<uint32_t>(w);
           }
           kp = std::move(p);
@@ -205,6 +212,9 @@ class CircuitReader {
       return nullptr;
     }
     buf.next(CircuitIO::kIdSize, c->id);
+    if (buf.remaining() != 0) {
+      return nullptr;
+    }
 
     if (enforce_circuit_id) {
       uint8_t idtmp[CircuitIO::kIdSize];

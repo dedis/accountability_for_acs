@@ -65,15 +65,29 @@ struct ZkProof {
 
   typedef typename Field::Elt Elt;
 
+  static size_t pad_start(const Circuit<Field> &c,
+                          const LigeroParam<Field> &p) {
+    const size_t nw = ZkCommon<Field>::num_witness(c);
+    if (c.gf16_packed_witness) {
+      const size_t aligned = p.nsub * p.w;
+      check(aligned >= nw, "aligned subfield boundary");
+      return aligned;
+    }
+    return nw;
+  }
+
   static LigeroParam<Field> make_param(const Circuit<Field> &c, size_t rate,
                                        size_t req) {
-    LigeroParam<Field> p(
-        ZkCommon<Field>::num_witness(c) + ZkCommon<Field>::pad_size(c),
-        ZkCommon<Field>::num_lqc(c), rate, req,
-        typename LigeroParam<Field>::DigestBytes{Crypto::kDigestSize});
+    const size_t nw = ZkCommon<Field>::num_witness(c);
+    const size_t pad_sz = ZkCommon<Field>::pad_size(c);
+    const size_t nq = ZkCommon<Field>::num_lqc(c);
+    const typename LigeroParam<Field>::DigestBytes dig{Crypto::kDigestSize};
     if (c.gf16_packed_witness) {
-      p.hash_subfield_rows(ZkCommon<Field>::num_witness(c));
-    } else if (c.subfield_boundary >= c.npub_in) {
+      return LigeroParam<Field>::aligned_subfield(nw, pad_sz, nq, rate, req,
+                                                  dig);
+    }
+    LigeroParam<Field> p(nw + pad_sz, nq, rate, req, dig);
+    if (c.subfield_boundary >= c.npub_in) {
       p.hash_subfield_rows((c.subfield_boundary - c.npub_in) * c.nc);
     }
     return p;
@@ -81,13 +95,16 @@ struct ZkProof {
 
   static LigeroParam<Field> make_param(const Circuit<Field> &c, size_t rate,
                                        size_t req, size_t block_enc) {
-    LigeroParam<Field> p(
-        ZkCommon<Field>::num_witness(c) + ZkCommon<Field>::pad_size(c),
-        ZkCommon<Field>::num_lqc(c), rate, req, block_enc,
-        typename LigeroParam<Field>::DigestBytes{Crypto::kDigestSize});
+    const size_t nw = ZkCommon<Field>::num_witness(c);
+    const size_t pad_sz = ZkCommon<Field>::pad_size(c);
+    const size_t nq = ZkCommon<Field>::num_lqc(c);
+    const typename LigeroParam<Field>::DigestBytes dig{Crypto::kDigestSize};
     if (c.gf16_packed_witness) {
-      p.hash_subfield_rows(ZkCommon<Field>::num_witness(c));
-    } else if (c.subfield_boundary >= c.npub_in) {
+      return LigeroParam<Field>::aligned_subfield(nw, pad_sz, nq, rate, req,
+                                                  dig, block_enc);
+    }
+    LigeroParam<Field> p(nw + pad_sz, nq, rate, req, block_enc, dig);
+    if (c.subfield_boundary >= c.npub_in) {
       p.hash_subfield_rows((c.subfield_boundary - c.npub_in) * c.nc);
     }
     return p;

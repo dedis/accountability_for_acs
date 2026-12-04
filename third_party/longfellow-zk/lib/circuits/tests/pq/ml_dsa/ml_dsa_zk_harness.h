@@ -52,24 +52,24 @@
 
 namespace proofs {
 
-// Proof field (an extension of Fq, q = 8380417), Ligero queries (rate 4)
+// Proof field (an extension of Fq, q = 8380417), Ligero queries (rate 8)
 // and SHAKE256 digest size of a NIST category. ml_dsa_*_zk_test checks the
 // soundness bits (zk/zk_soundness.h).
-//   MlDsaZkCategory3: Fq^12 (276 bits), 274 queries, 48-byte digests: at
+//   MlDsaZkCategory3: Fq^12 (276 bits), 200 queries, 48-byte digests: at
 //                     least 192 bits.
-//   MlDsaZkCategory5: Fq^12, 362 queries, 64-byte digests: at least 256 bits
+//   MlDsaZkCategory5: Fq^12, 320 queries, 64-byte digests: at least 256 bits
 //                     (the field terms give 263 bits).
 // The digest size is fixed per program (PROOFS_SHAKE256_DIGEST_BYTES).
 struct MlDsaZkCategory3 {
   using Field = Fp24Ext<12>;
   static constexpr size_t kDegree = 12;
-  static constexpr size_t kQueries = 274;
+  static constexpr size_t kQueries = 200;
   static constexpr size_t kDigestBytes = 48;
 };
 struct MlDsaZkCategory5 {
   using Field = Fp24Ext<12>;
   static constexpr size_t kDegree = 12;
-  static constexpr size_t kQueries = 362;
+  static constexpr size_t kQueries = 320;
   static constexpr size_t kDigestBytes = 64;
 };
 // ML-DSA-87 (K = 8) is category 5; ML-DSA-44 and ML-DSA-65 get category 3.
@@ -103,7 +103,7 @@ class MlDsaZkHarness {
   using RSFactory = typename MlDsaRs<Field>::Factory;
 
   static constexpr uint32_t kBeta = 7;
-  static constexpr size_t kRate = 4;
+  static constexpr size_t kRate = 8;
   static constexpr size_t kQueries = Z::kQueries;
   // Keccak-f calls of SHAKE256(mu || w1Encode(w'_1)), whose output fits in
   // one block (Sha3Circuit::assert_shake256).

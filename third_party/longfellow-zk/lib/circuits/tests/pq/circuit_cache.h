@@ -66,13 +66,15 @@ constexpr FieldID circuit_field_id() {
   }
 }
 
-// The first 8 bytes of the digest of H, in hex.
+// Full 32-byte hex digest of H (256-bit collision resistance).
 inline std::string hex_tag(SHA256& h) {
   uint8_t d[kSHA256DigestSize];
   h.DigestData(d);
-  char hex[17];
-  for (size_t i = 0; i < 8; ++i) snprintf(hex + 2 * i, 3, "%02x", d[i]);
-  return std::string(hex, 16);
+  char hex[2 * kSHA256DigestSize + 1];
+  for (size_t i = 0; i < kSHA256DigestSize; ++i) {
+    snprintf(hex + 2 * i, 3, "%02x", d[i]);
+  }
+  return std::string(hex, 2 * kSHA256DigestSize);
 }
 
 // The tag of the bytes of X, for a key: X has no padding.
@@ -112,9 +114,9 @@ inline const std::string& executable_tag() {
 }
 
 template <class Field, class Make>
-std::unique_ptr<Circuit<Field>> cached_circuit(const Field& f,
-                                               const std::string& key,
-                                               const Make& make) {
+std::unique_ptr<Circuit<Field>> cached_circuit(
+    const Field& f, const std::string& key, const Make& make,
+    const uint8_t* expected_id = nullptr) {
   const char* dir = std::getenv("PQ_CIRCUIT_CACHE");
   if (dir == nullptr || *dir == '\0') return make();
   {
@@ -127,8 +129,8 @@ std::unique_ptr<Circuit<Field>> cached_circuit(const Field& f,
       check(!ec, "cannot set the mode of PQ_CIRCUIT_CACHE");
     }
     struct stat st;
-    check(stat(dir, &st) == 0 && S_ISDIR(st.st_mode),
-          "PQ_CIRCUIT_CACHE is not a directory");
+    check(lstat(dir, &st) == 0 && S_ISDIR(st.st_mode),
+          "PQ_CIRCUIT_CACHE must be a real directory (not a symlink)");
     check(st.st_uid == geteuid() && (st.st_mode & (S_IWGRP | S_IWOTH)) == 0,
           "PQ_CIRCUIT_CACHE must belong to the user and not be writable by "
           "others");
@@ -136,16 +138,20 @@ std::unique_ptr<Circuit<Field>> cached_circuit(const Field& f,
   constexpr FieldID kId = circuit_field_id<Field>();
   const std::filesystem::path path =
       std::filesystem::path(dir) /
-      (key + "-f" + std::to_string(int(kId)) + "-" + executable_tag() +
+      (key + "-f" + std::to_string(int(kId)) + "-d" +
+       std::to_string(CircuitIO::kIdSize) + "-" + executable_tag() +
        ".circuit");
   std::error_code ec;
   if (std::filesystem::exists(path, ec)) {
-    // Mapped, not read: the file takes no heap memory.
-    const int fd = open(path.c_str(), O_RDONLY);
+    // Mapped, not read: the file takes no heap memory. O_NOFOLLOW + fstat
+    // prevent symlink redirection and untrusted file permissions.
+    const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW);
     check(fd >= 0, "cannot open a cached circuit");
     struct stat st;
-    check(fstat(fd, &st) == 0 && st.st_size > 0,
-          "cannot stat a cached circuit");
+    check(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+              st.st_uid == geteuid() &&
+              (st.st_mode & (S_IWGRP | S_IWOTH)) == 0,
+          "cached circuit must be a regular user-owned non-shared file");
     const size_t n = size_t(st.st_size);
     void* m = mmap(nullptr, n, PROT_READ, MAP_PRIVATE, fd, 0);
     check(close(fd) == 0 && m != MAP_FAILED, "cannot map a cached circuit");
@@ -154,20 +160,33 @@ std::unique_ptr<Circuit<Field>> cached_circuit(const Field& f,
         rb, /*enforce_circuit_id=*/true);
     check(munmap(m, n) == 0, "cannot unmap a cached circuit");
     check(c != nullptr, "corrupt cached circuit: delete PQ_CIRCUIT_CACHE");
+    if (expected_id != nullptr) {
+      check(std::memcmp(c->id, expected_id, CircuitIO::kIdSize) == 0,
+            "cached circuit ID does not match expected ID");
+    }
     return c;
   }
   check(!ec, "cannot stat PQ_CIRCUIT_CACHE");
   auto c = make();
+  if (expected_id != nullptr) {
+    check(std::memcmp(c->id, expected_id, CircuitIO::kIdSize) == 0,
+          "compiled circuit ID does not match expected ID");
+  }
   std::vector<uint8_t> bytes;
   CircuitWriter<Field>(f, kId).to_bytes(*c, bytes);
-  // Written under another name, then renamed: no reader sees a part.
+  // Written atomically (0600, O_EXCL | O_NOFOLLOW) under a temp name, then renamed.
   const std::string tmp = path.string() + ".tmp" + std::to_string(getpid());
   {
-    std::ofstream out(tmp, std::ios::binary);
-    out.write(reinterpret_cast<const char*>(bytes.data()),
-              std::streamsize(bytes.size()));
-    out.close();
-    check(out.good(), "cannot write a cached circuit");
+    const int wfd =
+        open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    check(wfd >= 0, "cannot create temp cached circuit");
+    size_t off = 0;
+    while (off < bytes.size()) {
+      const ssize_t w = write(wfd, bytes.data() + off, bytes.size() - off);
+      check(w > 0, "cannot write a cached circuit");
+      off += static_cast<size_t>(w);
+    }
+    check(close(wfd) == 0, "cannot close a cached circuit");
   }
   std::filesystem::rename(tmp, path, ec);
   check(!ec, "cannot store a cached circuit");

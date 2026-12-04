@@ -16,17 +16,25 @@
 #include "arrays/dense.h"
 #include "arrays/packed_layer.h"
 #include "circuits/compiler/compiler.h"
+#include "circuits/logic/compiler_backend.h"
+#include "circuits/logic/logic.h"
 #include "circuits/tests/pq/slh_dsa/malicious_zk_prover.h"
 #include "gf2k/gf2_128.h"
 #include "gf2k/lch14_reed_solomon.h"
 #include "ligero/ligero_param.h"
+#include "ligero/ligero_prover.h"
 #include "ligero/ligero_transcript.h"
+#include "proto/circuit_io.h"
+#include "proto/circuit_reader.h"
+#include "proto/circuit_writer.h"
 #include "random/secure_random_engine.h"
 #include "random/transcript.h"
 #include "sumcheck/circuit.h"
+#include "sumcheck/circuit_id.h"
 #include "util/log.h"
 #include "util/readbuffer.h"
 #include "zk/zk_common.h"
+#include "zk/zk_multi.h"
 #include "zk/zk_proof.h"
 #include "zk/zk_prover.h"
 #include "zk/zk_verifier.h"
@@ -596,6 +604,252 @@ TEST(ZkSoundness, PaddingCopiesGF2) {
 TEST(ZkSoundness, PaddingCopiesFp) {
   const FpSetup s;
   padding_copies(s);
+}
+
+// Circuit with gf16_packed_witness (vpublic_input<16>, no per-bit booleanity
+// gates): public 16-bit word A, private 16-bit words X and Y, asserts
+// Y == (X & A) ^ rotl1(X).
+std::unique_ptr<Circuit<GF2Setup::Field>> make_packed_circuit(
+    const GF2Setup::Field& F, size_t nc) {
+  using LC = Logic<GF2Setup::Field, CompilerBackend<GF2Setup::Field>>;
+  QuadCircuit<GF2Setup::Field> Q(F);
+  const CompilerBackend<GF2Setup::Field> cbk(&Q);
+  const LC lc(&cbk, F);
+  auto a = lc.template vpublic_input<16>();
+  Q.private_input();
+  auto x = lc.template vpublic_input<16>();
+  auto y = lc.template vpublic_input<16>();
+  Q.begin_full_field();
+  typename LC::v16 got;
+  for (size_t b = 0; b < 16; ++b) {
+    got[b] = lc.lxor(lc.land(x[b], a[b]), x[(b + 15) % 16]);
+  }
+  lc.assert_eq(lc.as_scalar(y), lc.as_scalar(got));
+  auto c = Q.mkcircuit(nc);
+  c->gf16_packed_witness = true;
+  c->npriv_words = 2;
+  circuit_id(c->id, *c, F);
+  return c;
+}
+
+uint16_t packed_step(uint16_t x, uint16_t a) {
+  return static_cast<uint16_t>((x & a) ^ static_cast<uint16_t>((x << 1) | (x >> 15)));
+}
+
+PackedLayer<GF2Setup::Field> fill_packed_layer(const GF2Setup::Field& F,
+                                               size_t nc, bool public_only,
+                                               uint16_t seed = 0x1357) {
+  const size_t n1 = public_only ? 17 : 49;
+  PackedLayer<GF2Setup::Field> layer(nc, n1, F);
+  for (size_t c = 0; c < nc; ++c) {
+    const uint16_t a = static_cast<uint16_t>(seed + 257 * c);
+    const uint16_t x = static_cast<uint16_t>(0xA55A ^ (37 * c));
+    const uint16_t y = packed_step(x, a);
+    layer.set_bit(0, c, true);
+    for (size_t b = 0; b < 16; ++b) layer.set_bit(1 + b, c, (a >> b) & 1u);
+    if (!public_only) {
+      for (size_t b = 0; b < 16; ++b) layer.set_bit(17 + b, c, (x >> b) & 1u);
+      for (size_t b = 0; b < 16; ++b) layer.set_bit(33 + b, c, (y >> b) & 1u);
+    }
+  }
+  return layer;
+}
+
+// Single-circuit ZkProver/ZkVerifier with gf16_packed_witness: verifies
+// aligned subfield rows (no buffer overflow in setup_lqc), honest acceptance,
+// rejection of tampered s_hat[0..15], and rejection of non-subfield witnesses
+// even when nw % w != 0.
+TEST(ZkSoundness, PackedWitnessSingleCircuit) {
+  set_log_level(ERROR);
+  const GF2Setup s;
+  using Field = GF2Setup::Field;
+  using RS = GF2Setup::RSFactory;
+  for (size_t nc : {size_t(3), size_t(13)}) {
+    auto c = make_packed_circuit(s.F, nc);
+    auto w = fill_packed_layer(s.F, nc, /*public_only=*/false);
+    auto pub = fill_packed_layer(s.F, nc, /*public_only=*/true);
+
+    ZkProof<Field> proof(*c, kRate, kQueries);
+    // All private witnesses must fall strictly inside subfield-checked rows.
+    const size_t nw = ZkCommon<Field>::num_witness(*c);
+    EXPECT_GE(proof.param.nsub * proof.param.w, nw);
+    EXPECT_NE(nw % proof.param.w, 0u);
+
+    ZkProver<Field, RS> prover(*c, s.F, s.rsf, /*low_memory=*/true);
+    SecureRandomEngine rng;
+    Transcript tp(reinterpret_cast<const uint8_t*>("packed"), 6);
+    prover.commit(proof, w, tp, rng);
+    ASSERT_TRUE(prover.prove(proof, w, tp));
+
+    std::vector<uint8_t> bytes;
+    proof.write(bytes, s.F);
+    ZkProof<Field> parsed(*c, kRate, kQueries);
+    ReadBuffer rb(bytes);
+    ASSERT_TRUE(parsed.read(rb, s.F));
+
+    ZkVerifier<Field, RS> verifier(*c, s.rsf, kRate, kQueries, s.F);
+    Transcript tv(reinterpret_cast<const uint8_t*>("packed"), 6);
+    verifier.recv_commitment(parsed, tv);
+    EXPECT_TRUE(verifier.verify(parsed, pub, tv)) << "nc=" << nc;
+
+    // Tamper each s_hat[j] and confirm rejection.
+    for (size_t j = 0; j < 16; ++j) {
+      ZkProof<Field> bad(*c, kRate, kQueries);
+      ReadBuffer rb2(bytes);
+      ASSERT_TRUE(bad.read(rb2, s.F));
+      s.F.add(bad.proof.s_hat[j], s.F.one());
+      Transcript tv2(reinterpret_cast<const uint8_t*>("packed"), 6);
+      verifier.recv_commitment(bad, tv2);
+      EXPECT_FALSE(verifier.verify(bad, pub, tv2)) << "nc=" << nc << " j=" << j;
+    }
+
+    // Tamper a single opened element in the last subfield row (containing the
+    // tail of the packed witness) to a non-subfield element: subfield_check
+    // must reject immediately.
+    ZkProof<Field> non_sub(*c, kRate, kQueries);
+    ReadBuffer rb3(bytes);
+    ASSERT_TRUE(non_sub.read(rb3, s.F));
+    const size_t last_sub_row = non_sub.param.iw + non_sub.param.nsub - 1;
+    s.F.add(non_sub.com_proof.req_at(last_sub_row, 0), s.F.x());
+    ASSERT_FALSE(s.F.in_subfield(non_sub.com_proof.req_at(last_sub_row, 0)));
+    Transcript tv3(reinterpret_cast<const uint8_t*>("packed"), 6);
+    verifier.recv_commitment(non_sub, tv3);
+    EXPECT_FALSE(verifier.verify(non_sub, pub, tv3)) << "nc=" << nc;
+  }
+}
+
+// Multi-circuit ZkMultiProver/ZkMultiVerifier with mixed unpacked +
+// gf16_packed_witness parts: verifies full subfield coverage of the tail
+// witness row, honest acceptance, broken cross-part link rejection, and
+// Crypto-parameterized circuit_id.
+TEST(ZkSoundness, MultiCircuitPackedAndSubfieldAlignment) {
+  set_log_level(ERROR);
+  const GF2Setup s;
+  using Field = GF2Setup::Field;
+  using RS = GF2Setup::RSFactory;
+  using Common = ZkCommon<Field>;
+
+  const size_t nc0 = 5, nc1 = 7;
+  auto c0 = make_packed_circuit(s.F, nc0);
+  auto c1 = make_packed_circuit(s.F, nc1);
+  ZkMultiLayout<Field> lay({c0.get(), c1.get()}, {1, 1});
+  const auto param = lay.ligero_param(kRate, kQueries);
+  EXPECT_GE(param.nsub * param.w, lay.num_witness());
+  EXPECT_NE(lay.num_witness() % param.w, 0u);
+
+  auto w0 = fill_packed_layer(s.F, nc0, /*public_only=*/false, 0x1111);
+  auto w1 = fill_packed_layer(s.F, nc1, /*public_only=*/false, 0x2222);
+  auto p0 = fill_packed_layer(s.F, nc0, /*public_only=*/true, 0x1111);
+  auto p1 = fill_packed_layer(s.F, nc1, /*public_only=*/true, 0x2222);
+
+  // Link word 0 of copy 0 of part 0 to its known value via ExtraConstraints.
+  Common::ExtraConstraints extra;
+  const uint32_t widx = static_cast<uint32_t>(lay.index_packed(0, 0, 0));
+  extra.a.push_back(LigeroUnitTerm{0, widx, false});
+  extra.b.push_back(s.F.of_scalar(0xA55A));
+
+  // Verify with both default Shake256Crypto and non-default Sha256Crypto
+  // (exercises Crypto-parameterized circuit_id in initialize_sumcheck_fiat_shamir).
+  auto run_suite = [&](auto tag) {
+    using Crypto = decltype(tag);
+    ZkMultiProof<Field, Crypto> proof(lay, kRate, kQueries);
+    ZkMultiProver<Field, RS, Crypto> prover(lay, s.F, s.rsf);
+    SecureRandomEngine rng;
+    TranscriptT<Crypto> tp(reinterpret_cast<const uint8_t*>("multi"), 5);
+    prover.commit(proof, {&w0, &w1}, tp, rng);
+    ASSERT_TRUE(prover.prove(proof, {&w0, &w1}, tp, extra));
+
+    std::vector<uint8_t> bytes;
+    proof.write(bytes, s.F);
+    ZkMultiProof<Field, Crypto> parsed(lay, kRate, kQueries);
+    ReadBuffer rb(bytes);
+    ASSERT_TRUE(parsed.read(rb, s.F));
+
+    ZkMultiVerifier<Field, RS, Crypto> verifier(lay, s.rsf, kRate, kQueries,
+                                                s.F);
+    TranscriptT<Crypto> tv(reinterpret_cast<const uint8_t*>("multi"), 5);
+    verifier.recv_commitment(parsed, tv);
+    EXPECT_TRUE(verifier.verify(parsed, {&p0, &p1}, tv, extra));
+
+    // Wrong extra constraint RHS must fail.
+    Common::ExtraConstraints bad_extra = extra;
+    s.F.add(bad_extra.b[0], s.F.one());
+    TranscriptT<Crypto> tv2(reinterpret_cast<const uint8_t*>("multi"), 5);
+    verifier.recv_commitment(parsed, tv2);
+    EXPECT_FALSE(verifier.verify(parsed, {&p0, &p1}, tv2, bad_extra));
+
+    // Non-subfield element in the last subfield row (containing part 1 tail)
+    // must be rejected.
+    ZkMultiProof<Field, Crypto> bad_sub(lay, kRate, kQueries);
+    ReadBuffer rb2(bytes);
+    ASSERT_TRUE(bad_sub.read(rb2, s.F));
+    const size_t tail_row = bad_sub.param.iw + bad_sub.param.nsub - 1;
+    s.F.add(bad_sub.com_proof.req_at(tail_row, 0), s.F.x());
+    TranscriptT<Crypto> tv3(reinterpret_cast<const uint8_t*>("multi"), 5);
+    verifier.recv_commitment(bad_sub, tv3);
+    EXPECT_FALSE(verifier.verify(bad_sub, {&p0, &p1}, tv3, extra));
+  };
+  run_suite(DefaultCrypto{});
+  run_suite(Sha256Crypto{});
+}
+
+// CircuitReader rejects malformed version-2 circuits (wrong npriv_words,
+// duplicate KeccakPost wires, trailing bytes) and SHAKE256T resets state on
+// DigestData.
+TEST(ZkSoundness, CircuitReaderValidationAndShakeReset) {
+  const GF2Setup s;
+  using Field = GF2Setup::Field;
+  auto c = make_packed_circuit(s.F, 3);
+  std::vector<uint8_t> bytes;
+  CircuitWriter<Field>(s.F, GF2_128_ID).to_bytes(*c, bytes);
+
+  // Valid round-trip.
+  {
+    ReadBuffer rb(bytes);
+    EXPECT_NE(CircuitReader<Field>(s.F, GF2_128_ID).from_bytes(rb, true),
+              nullptr);
+  }
+  // Trailing byte rejected.
+  {
+    std::vector<uint8_t> bad = bytes;
+    bad.push_back(0);
+    ReadBuffer rb(bad);
+    EXPECT_EQ(CircuitReader<Field>(s.F, GF2_128_ID).from_bytes(rb, true),
+              nullptr);
+  }
+  // Wrong npriv_words rejected even with enforce_circuit_id = false.
+  {
+    // Header: 1 byte version + 8 * kBytesPerSizeT + numconst * Field::kBytes +
+    // 1 byte gf16_packed_witness + kBytesPerSizeT npriv_words.
+    std::vector<uint8_t> bad = bytes;
+    // Flip npriv_words from 2 to 3 by scanning past constants (read numconst).
+    const size_t numconst_off = 1 + 7 * CircuitIO::kBytesPerSizeT;
+    size_t numconst = 0;
+    for (size_t i = 0; i < CircuitIO::kBytesPerSizeT; ++i) {
+      numconst |= size_t(bad[numconst_off + i]) << (8 * i);
+    }
+    const size_t npriv_off =
+        1 + 8 * CircuitIO::kBytesPerSizeT + numconst * Field::kBytes + 1;
+    ASSERT_LT(npriv_off, bad.size());
+    bad[npriv_off] ^= 1;
+    ReadBuffer rb(bad);
+    EXPECT_EQ(CircuitReader<Field>(s.F, GF2_128_ID).from_bytes(rb, false),
+              nullptr);
+  }
+
+  // SHAKE256T reuse after DigestData produces the same digest as a fresh state.
+  const uint8_t msg[] = {'t', 'e', 's', 't'};
+  uint8_t d1[48], d2[48], d3[48];
+  SHAKE256T<48> h;
+  h.Update(msg, sizeof(msg));
+  h.DigestData(d1);
+  h.Update(msg, sizeof(msg));
+  h.DigestData(d2);
+  SHAKE256T<48> fresh;
+  fresh.Update(msg, sizeof(msg));
+  fresh.DigestData(d3);
+  EXPECT_EQ(std::memcmp(d1, d3, sizeof(d1)), 0);
+  EXPECT_EQ(std::memcmp(d2, d3, sizeof(d2)), 0);
 }
 
 }  // namespace

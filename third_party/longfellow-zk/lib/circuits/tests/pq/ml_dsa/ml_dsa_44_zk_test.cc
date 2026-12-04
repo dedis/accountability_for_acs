@@ -19,7 +19,7 @@ namespace {
 struct MlDsaZkCategory2 {
   using Field = Fp24Ext<12>;
   static constexpr size_t kDegree = 12;
-  static constexpr size_t kQueries = 181;
+  static constexpr size_t kQueries = 134;
   static constexpr size_t kDigestBytes = 48;
 };
 

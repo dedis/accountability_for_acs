@@ -136,6 +136,7 @@ class SHAKE256T {
       }
       std::memcpy(out, st_, rem);
     }
+    std::memset(st_, 0, sizeof(st_));
     pos_ = 0;
   }
 
@@ -223,6 +224,8 @@ class SHAKE256T {
       std::memcpy(pa, a.st_, rem);
       std::memcpy(pb, b.st_, rem);
     }
+    std::memset(a.st_, 0, sizeof(a.st_));
+    std::memset(b.st_, 0, sizeof(b.st_));
     a.pos_ = b.pos_ = 0;
   }
 

@@ -48,20 +48,21 @@
 namespace proofs {
 namespace slh_dsa {
 
-// Proof field, Ligero queries (rate 4, BCIKS20 Johnson bound) and SHAKE256
-// digest size of a NIST category. slh_dsa_zk_test checks zk/zk_soundness.h.
-//   ZkCategory3: GF(2^256), 204 queries, 48-byte SHAKE256: at least 192 bits.
-//   ZkCategory5: GF(2^384), 259 queries, 64-byte SHAKE256: at least 256 bits.
+// Proof field, Ligero queries (rate 8, provable BCIKS20 + RS[n, 2k-1] Johnson
+// bound) and SHAKE256 digest size of a NIST category. slh_dsa_zk_test checks
+// zk/zk_soundness.h.
+//   ZkCategory3: GF(2^256), 200 queries, 48-byte SHAKE256: at least 192 bits.
+//   ZkCategory5: GF(2^384), 264 queries, 64-byte SHAKE256: at least 256 bits.
 struct ZkCategory3 {
   using Field = GF2_128Ext<2>;
   using Crypto = Shake256Crypto<48>;
-  static constexpr size_t kQueries = 204;
+  static constexpr size_t kQueries = 200;
   static constexpr size_t kDigestBytes = 48;
 };
 struct ZkCategory5 {
   using Field = GF2_128Ext<3>;
   using Crypto = Shake256Crypto<64>;
-  static constexpr size_t kQueries = 259;
+  static constexpr size_t kQueries = 264;
   static constexpr size_t kDigestBytes = 64;
 };
 template <class P>
@@ -103,7 +104,7 @@ class SlhDsaZk {
   static constexpr uint8_t kDomainTag[] = {'s', 'l', 'h', '-', 'd', 's', 'a'};
 
  public:
-  static constexpr size_t kLigeroRate = 4;
+  static constexpr size_t kLigeroRate = 8;
   static constexpr size_t kLigeroQueries = Z::kQueries;
 
   // Longest message; each 136 bytes add one copy. Not a FIPS 205 limit: it

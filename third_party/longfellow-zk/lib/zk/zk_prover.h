@@ -75,7 +75,7 @@ class ZkProver : public ProverLayers<Field> {
         low_memory_(low_memory),
         stride_(stride),
         pad_(c_.nl),
-        lqc_(c_.nl),
+        lqc_(ZkCommon<Field>::num_lqc(c_)),
         lp_(nullptr) {}
 
   void commit(ZkProof<Field, Crypto>& zkp, const Dense<Field>& W,
@@ -92,9 +92,13 @@ class ZkProver : public ProverLayers<Field> {
           "inputs do not match the circuit");
 
     // Rebase the circuit SUBFIELD_BOUNDARY (if any) to start at
-    // NPUB_IN, for all copies.
+    // NPUB_IN, for all copies; packed GF(2^16) circuits align pads to a
+    // full subfield row boundary so subfield_check covers every witness.
+    pad_base_ = ZkProof<Field, Crypto>::pad_start(c_, zkp.param);
     size_t subfield_boundary = 0;
-    if (c_.subfield_boundary >= c_.npub_in) {
+    if (c_.gf16_packed_witness) {
+      subfield_boundary = pad_base_;
+    } else if (c_.subfield_boundary >= c_.npub_in) {
       subfield_boundary = (c_.subfield_boundary - c_.npub_in) * c_.nc;
     }
 
@@ -102,13 +106,13 @@ class ZkProver : public ProverLayers<Field> {
     std::vector<Elt> pad;
     pad.reserve(ZkCommon<Field>::pad_size(c_));
     fill_pad(rng, pad);
-    ZkCommon<Field>::setup_lqc(c_, lqc_, n_witness_ /* = start_pad */);
+    ZkCommon<Field>::setup_lqc(c_, lqc_, pad_base_);
 
     // Commit to witness and pad. Layout of the com:
-    // 0 ...<witnesses>... start_pad <pad> len. W holds input I of copy C at
-    // nc * I + C, so the private inputs of all copies are contiguous from
-    // npub_in * nc (ZkCommon::witness_index).
-    const Committed committed{W, c_.npub_in * c_.nc, n_witness_, pad};
+    // 0 ...<witnesses>... [zero align] pad_base <pad> len. W holds input I
+    // of copy C at nc * I + C, so the private inputs of all copies are
+    // contiguous from npub_in * nc (ZkCommon::witness_index).
+    const Committed committed{c_, W, n_witness_, pad_base_, pad, f_};
     lp_ = std::make_unique<LigeroProver<Field, ReedSolomonFactory, Crypto>>(
         zkp.param, low_memory_);
     lp_->commit(zkp.com, tp, committed, subfield_boundary, &lqc_[0], rsf_,
@@ -184,11 +188,12 @@ class ZkProver : public ProverLayers<Field> {
     //    Form the sparse matrix A and vector b such that A*w = b.
     std::vector<LigeroLinearConstraint<Field>> a;
     std::vector<Elt> b;
-    LigeroProductRow<Field> row;
+    std::vector<LigeroProductRow<Field>> rows;
     a.reserve(ZkCommon<Field>::num_terms(c_));
-    b.reserve(c_.nl + 1);
+    b.reserve(ZkCommon<Field>::num_rows(c_));
     size_t ci = ZkCommon<Field>::verifier_constraints(
-        c_, W, zkp.proof, &aux, a, b, row, tsp, n_witness_, f_);
+        c_, W, zkp.proof, &aux, a, b, rows, tsp, pad_base_, f_, /*first=*/0,
+        &zkp.proof, &pad_);
     LigeroUnitSpan<Field> units;
     LigeroTermSpan<Field> spans[2] = {{a.data(), a.size(), 0}, {nullptr, 0, 0}};
     size_t nspans = 1;
@@ -213,7 +218,7 @@ class ZkProver : public ProverLayers<Field> {
         extra != nullptr ? ZkCommon<Field>::template extra_hash<Crypto>(*extra, f_)
                          : LigeroHashT<Crypto>{0xde, 0xad, 0xbe, 0xef};
     lp->prove(zkp.com_proof, tsp, ci, spans, nspans, units, hash_of_A, &lqc_[0],
-              rsf_, f_, &row, 1);
+              rsf_, f_, rows.data(), rows.size());
 
     log(INFO, "Prover Done: flag");
     return true;
@@ -234,15 +239,37 @@ class ZkProver : public ProverLayers<Field> {
   Proof<Field> pad_;
 
   // The committed vector (not upstream): the private inputs of all copies,
-  // read from the packed inputs in the layout of Dense, then the pad.
+  // read from the packed inputs in the layout of Dense (packed 16-to-1 when
+  // gf16_packed_witness is set), optional zero alignment, then the pad.
   struct Committed {
+    const Circuit<Field>& c;
     const PackedLayer<Field>& w;
-    size_t first, n_witness;
+    size_t n_witness, pad_base;
     const std::vector<Elt>& pad;
+    const Field& f;
     Elt operator[](size_t j) const {
-      return j < n_witness ? w.at(first + j) : pad[j - n_witness];
+      if (j >= pad_base) return pad[j - pad_base];
+      if (j >= n_witness) return f.zero();
+      if (!c.gf16_packed_witness) return w.at(c.npub_in * c.nc + j);
+      if constexpr (Field::kCharacteristicTwo) {
+        const size_t word = j / c.nc;
+        const size_t copy = j % c.nc;
+        const size_t base = c.npub_in + 16 * word;
+        const size_t nb = std::min<size_t>(16, c.ninputs - base);
+        uint64_t u = 0;
+        for (size_t k = 0; k < nb; ++k) {
+          const uint64_t* bw = w.bits(base + k);
+          check(bw != nullptr, "gf16_packed_witness expects bit inputs");
+          u |= ((bw[copy / 64] >> (copy % 64)) & 1u) << k;
+        }
+        return f.of_scalar(u);
+      } else {
+        check(false, "gf16_packed_witness requires characteristic two");
+        return f.zero();
+      }
     }
   };
+  size_t pad_base_ = 0;
   std::vector<LigeroQuadraticConstraint> lqc_;
   std::unique_ptr<LigeroProver<Field, ReedSolomonFactory, Crypto>> lp_;
 };

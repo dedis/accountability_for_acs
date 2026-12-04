@@ -227,8 +227,19 @@ class ProverLayers {
     };
     // The first evaluation, then the outputs (layer 0), which must be zero.
     if (!evaluate(nl - 1, 0, /*keep_all=*/false)) return false;
-    if (!eval_layer(circ->l[0].quad.get(), circ->nv, input(0), nullptr, terms,
-                    start, row, F)) {
+    if (circ->l[0].keccak_post != nullptr) {
+      PackedLayer out0(nc, circ->nv, F);
+      if (!eval_layer(circ->l[0].quad.get(), circ->nv, input(0), &out0, terms,
+                      start, row, F, circ->l[0].keccak_post.get())) {
+        return false;
+      }
+      for (corner_t g = 0; g < circ->nv; ++g) {
+        for (corner_t c = 0; c < nc; ++c) {
+          if (out0.at(nc * g + c) != F.zero()) return false;
+        }
+      }
+    } else if (!eval_layer(circ->l[0].quad.get(), circ->nv, input(0), nullptr,
+                           terms, start, row, F)) {
       return false;
     }
 
