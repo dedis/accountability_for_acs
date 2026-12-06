@@ -105,31 +105,34 @@ class LigeroVerifier {
       return false;
     }
 
-    if (!merkle_check(p, commitment, proof, &idx[0], F)) {
+    if (!merkle_check(p, commitment, proof, idx.data(), F)) {
       *why = "merkle_check failed";
       return false;
     }
 
-    if (!low_degree_check(p, proof, &idx[0], &u_ldt[0], interpolator, F)) {
+    if (!low_degree_check(p, proof, idx.data(), u_ldt.data(), interpolator,
+                          F)) {
       *why = "low_degree_check failed";
       return false;
     }
 
     {
       // linear check
-      const LigeroRows<Field> rows(p, nl, spans, nspans, units, &alphal[0],
-                                   lqc, &alphaq[0], F, row, nrowp);
-      if (!dot_check(p, proof, &idx[0], rows, interpolator, F)) {
+      const LigeroRows<Field> rows(p, nl, spans, nspans, units, alphal.data(),
+                                   lqc, alphaq.data(), F, row, nrowp);
+      if (!dot_check(p, proof, idx.data(), rows, interpolator, F)) {
         *why = "dot_check failed";
         return false;
       }
 
       // check the putative value of the inner product
       check(units.row_offset <= nl, "unit rows");
-      Elt want_dot = Blas<Field>::dot(units.row_offset, b, 1, &alphal[0], 1, F);
+      Elt want_dot =
+          Blas<Field>::dot(units.row_offset, b, 1, alphal.data(), 1, F);
       if (units.row_offset < nl) {
-        F.add(want_dot, Blas<Field>::dot(nl - units.row_offset, units.b, 1,
-                                         &alphal[units.row_offset], 1, F));
+        F.add(want_dot,
+              Blas<Field>::dot(nl - units.row_offset, units.b, 1,
+                               alphal.data() + units.row_offset, 1, F));
       }
       Elt proof_dot = Blas<Field>::dot1(p.w, &proof.y_dot[p.r], 1, F);
       if (want_dot != proof_dot) {
@@ -138,7 +141,8 @@ class LigeroVerifier {
       }
     }
 
-    if (!quadratic_check(p, proof, &idx[0], &u_quad[0], interpolator, F)) {
+    if (!quadratic_check(p, proof, idx.data(), u_quad.data(), interpolator,
+                         F)) {
       *why = "quadratic_check failed";
       return false;
     }
@@ -159,7 +163,7 @@ class LigeroVerifier {
                              const Field& F) {
     const Challenges ch(p, proof, ts, nl, hash_of_llterm, F);
     return subfield_check(p, proof, F) &&
-           merkle_check(p, commitment, proof, &ch.idx[0], F);
+           merkle_check(p, commitment, proof, ch.idx.data(), F);
   }
 
  private:
@@ -188,23 +192,23 @@ class LigeroVerifier {
       ts.write(hash_of_llterm.bytes, hash_of_llterm.kLength);
 
       // V -> P
-      LigeroTranscript<Field>::gen_uldt(&u_ldt[0], p, ts, F);
+      LigeroTranscript<Field>::gen_uldt(u_ldt.data(), p, ts, F);
 
       // V -> P
-      LigeroTranscript<Field>::gen_alphal(nl, &alphal[0], ts, F);
-      LigeroTranscript<Field>::gen_alphaq(&alphaq[0], p, ts, F);
+      LigeroTranscript<Field>::gen_alphal(nl, alphal.data(), ts, F);
+      LigeroTranscript<Field>::gen_alphaq(alphaq.data(), p, ts, F);
 
       // V -> P
-      LigeroTranscript<Field>::gen_uquad(&u_quad[0], p, ts, F);
+      LigeroTranscript<Field>::gen_uquad(u_quad.data(), p, ts, F);
 
       // P -> V
-      ts.write(&proof.y_ldt[0], 1, p.block, F);
-      ts.write(&proof.y_dot[0], 1, p.dblock, F);
-      ts.write(&proof.y_quad_0[0], 1, p.r, F);
-      ts.write(&proof.y_quad_2[0], 1, p.dblock - p.block, F);
+      ts.write(proof.y_ldt.data(), 1, p.block, F);
+      ts.write(proof.y_dot.data(), 1, p.dblock, F);
+      ts.write(proof.y_quad_0.data(), 1, p.r, F);
+      ts.write(proof.y_quad_2.data(), 1, p.dblock - p.block, F);
 
       // V -> P
-      LigeroTranscript<Field>::gen_idx(&idx[0], p, ts, F);
+      LigeroTranscript<Field>::gen_idx(idx.data(), p, ts, F);
     }
   };
 

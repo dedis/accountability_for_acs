@@ -27,6 +27,7 @@
 // PRF is keyed SHAKE256. Every translation unit of a program must agree on
 // PROOFS_SHAKE256 and PROOFS_SHAKE256_DIGEST_BYTES.
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -57,7 +58,10 @@ class SHA256 {
   SHA256(const SHA256&) = delete;
   SHA256& operator=(const SHA256&) = delete;
 
-  void Update(const uint8_t bytes[/*n*/], size_t n) { SHA256_Update(&sha_, bytes, n); }
+  void Update(const uint8_t bytes[/*n*/], size_t n) {
+    check(n < INT_MAX, "n < INT_MAX");
+    SHA256_Update(&sha_, bytes, n);
+  }
   void DigestData(uint8_t digest[/* kDigestSize */]) {
     SHA256_Final(digest, &sha_);
   }

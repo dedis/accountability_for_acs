@@ -530,6 +530,9 @@ class LigeroCommon {
         // index into [_ , W] arrays
         size_t iw = j + i * p.w;
         const auto *l = &lqc[iw];
+        proofs::check(l->x < p.nw, "l->x < p.nw");
+        proofs::check(l->y < p.nw, "l->y < p.nw");
+        proofs::check(l->z < p.nw, "l->z < p.nw");
         F.add(Ax[iw], alphaq[iw][0]);
         F.sub(A[l->x], alphaq[iw][0]);
 
@@ -690,6 +693,9 @@ class LigeroRows {
                  az = ay + p.nqtriples * p.w;
     for (size_t iw = 0; iw < p.nq; ++iw) {
       const auto &l = lqc[iw];
+      proofs::check(l.x < p.nw, "l.x < p.nw");
+      proofs::check(l.y < p.nw, "l.y < p.nw");
+      proofs::check(l.z < p.nw, "l.z < p.nw");
       quad_.push_back({ax + iw, alphaq[iw][0], false});
       quad_.push_back({l.x, alphaq[iw][0], true});
       quad_.push_back({ay + iw, alphaq[iw][1], false});

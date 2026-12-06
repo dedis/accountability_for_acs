@@ -271,8 +271,8 @@ class LigeroProver {
       std::vector<Elt> u_ldt(p_.nwqrow);
 
       // V -> P
-      LigeroTranscript<Field>::gen_uldt(&u_ldt[0], p_, ts, F);
-      low_degree_proof(&proof.y_ldt[0], &u_ldt[0], F);
+      LigeroTranscript<Field>::gen_uldt(u_ldt.data(), p_, ts, F);
+      low_degree_proof(proof.y_ldt.data(), u_ldt.data(), F);
     }
 
     {
@@ -280,38 +280,39 @@ class LigeroProver {
       std::vector<std::array<Elt, 3>> alphaq(p_.nq);
 
       // V -> P
-      LigeroTranscript<Field>::gen_alphal(nl, &alphal[0], ts, F);
-      LigeroTranscript<Field>::gen_alphaq(&alphaq[0], p_, ts, F);
+      LigeroTranscript<Field>::gen_alphal(nl, alphal.data(), ts, F);
+      LigeroTranscript<Field>::gen_alphaq(alphaq.data(), p_, ts, F);
 
-      const LigeroRows<Field> rows(p_, nl, spans, nspans, units, &alphal[0],
-                                   lqc, &alphaq[0], F, row, nrowp);
-      dot_proof(&proof.y_dot[0], rows, interpolator, F);
+      const LigeroRows<Field> rows(p_, nl, spans, nspans, units, alphal.data(),
+                                   lqc, alphaq.data(), F, row, nrowp);
+      dot_proof(proof.y_dot.data(), rows, interpolator, F);
     }
 
     {
       std::vector<Elt> u_quad(p_.nqtriples);
 
       // V -> P
-      LigeroTranscript<Field>::gen_uquad(&u_quad[0], p_, ts, F);
-      quadratic_proof(&proof.y_quad_0[0], &proof.y_quad_2[0], &u_quad[0], F);
+      LigeroTranscript<Field>::gen_uquad(u_quad.data(), p_, ts, F);
+      quadratic_proof(proof.y_quad_0.data(), proof.y_quad_2.data(),
+                      u_quad.data(), F);
     }
 
     {
       // P -> V
-      ts.write(&proof.y_ldt[0], 1, p_.block, F);
-      ts.write(&proof.y_dot[0], 1, p_.dblock, F);
-      ts.write(&proof.y_quad_0[0], 1, p_.r, F);
-      ts.write(&proof.y_quad_2[0], 1, p_.dblock - p_.block, F);
+      ts.write(proof.y_ldt.data(), 1, p_.block, F);
+      ts.write(proof.y_dot.data(), 1, p_.dblock, F);
+      ts.write(proof.y_quad_0.data(), 1, p_.r, F);
+      ts.write(proof.y_quad_2.data(), 1, p_.dblock - p_.block, F);
     }
 
     {
       std::vector<size_t> idx(p_.nreq);
       // V -> P
-      LigeroTranscript<Field>::gen_idx(&idx[0], p_, ts, F);
+      LigeroTranscript<Field>::gen_idx(idx.data(), p_, ts, F);
 
-      compute_req(proof, &idx[0], interpolator);
+      compute_req(proof, idx.data(), interpolator);
 
-      mc_.open(proof.merkle, &idx[0], p_.nreq);
+      mc_.open(proof.merkle, idx.data(), p_.nreq);
     }
   }
 
@@ -570,6 +571,9 @@ class LigeroProver {
 
       for (size_t j = 0; j < p_.w && j + i * p_.w < p_.nq; ++j) {
         const auto *l = &lqc[j + i * p_.w];
+        check(l->x < p_.nw, "l->x < p_.nw");
+        check(l->y < p_.nw, "l->y < p_.nw");
+        check(l->z < p_.nw, "l->z < p_.nw");
         check(W[l->z] == F.mulf(W[l->x], W[l->y]),
               "invalid quadratic constraints");
         tableau_at(iqx + i, j + p_.r) = W[l->x];
