@@ -10,8 +10,6 @@ use babyjub::curve::{fr_to_fq, Fq, Fr, Point, PointAffine};
 use babyjub::eddsa::{self, SecretKey, Signature};
 use babyjub::poseidon::Poseidon;
 
-use crate::hash;
-
 /// A signature scheme for C4. The identity `IDu` is the Baby Jubjub point that
 /// C3 encrypts; `verify` finds the verification key from it.
 ///
@@ -78,7 +76,7 @@ impl Scheme for EdDsa {
 /// The message signed by C4: `H(t, D2.x, D2.y)`.
 #[inline]
 pub fn tag_message(poseidon: &Poseidon, t: Fr, d2: PointAffine) -> Fq {
-    hash::to_fq(poseidon, &[fr_to_fq(t), d2.x, d2.y])
+    poseidon.hash(&[fr_to_fq(t), d2.x, d2.y])
 }
 
 /// Signs the C4 tag under the user signing key.

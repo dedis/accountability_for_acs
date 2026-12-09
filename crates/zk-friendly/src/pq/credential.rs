@@ -55,7 +55,7 @@ pub const fn id_slot(cft: bool) -> usize {
 
 /// `ID = SHAKE256(pk, 64 bytes)`.
 pub fn id_of<P: PqSig>(pk: &P::PublicKey) -> Id {
-    shake::shake256(&[&P::public_key_bytes(pk)])
+    shake::shake256(&[P::public_key_bytes(pk).as_ref()])
 }
 
 /// A presentation. With CFT, `rid`, `verifier`, `ct` and `h` are public;
@@ -90,6 +90,7 @@ pub struct Credential<P: PqSig = Selected> {
     issuer_sk: P::SigningKey,
     holder_pk: P::PublicKey,
     holder_sk: P::SigningKey,
+    holder_id: Id,
     pub cft: bool,
     pub attrs: [Attribute; NUM_ATTRS],
     pub max_birth_ms: u64,
@@ -125,10 +126,10 @@ impl<P: PqSig> Credential<P> {
         attrs[SLOT_BIRTH] = timestamp(max_birth_ms - days_ms(365));
         attrs[SLOT_VALID_FROM] = timestamp(BASE_NOW_MS - days_ms(1));
         attrs[SLOT_VALID_UNTIL] = timestamp(BASE_NOW_MS + days_ms(365));
-        let id = id_of::<P>(&holder_pk);
+        let holder_id = id_of::<P>(&holder_pk);
         let s = id_slot(cft);
-        attrs[s].copy_from_slice(&id[..ATTR_BYTES]);
-        attrs[s + 1].copy_from_slice(&id[ATTR_BYTES..]);
+        attrs[s].copy_from_slice(&holder_id[..ATTR_BYTES]);
+        attrs[s + 1].copy_from_slice(&holder_id[ATTR_BYTES..]);
 
         let signature = P::sign(&issuer_sk, &digest(&attrs))?;
         Ok(Self {
@@ -136,6 +137,7 @@ impl<P: PqSig> Credential<P> {
             issuer_sk,
             holder_pk,
             holder_sk,
+            holder_id,
             cft,
             attrs,
             max_birth_ms,
@@ -174,7 +176,7 @@ impl<P: PqSig> Credential<P> {
             let r2: [u8; NONCE_BYTES] = rng.gen();
             let t = shake::event_tag(now_ms, rid, verifier);
             let mut m = [0u8; MSG_BYTES];
-            m[..ID_BYTES].copy_from_slice(&id_of::<P>(&self.holder_pk));
+            m[..ID_BYTES].copy_from_slice(&self.holder_id);
             m[ID_BYTES..].copy_from_slice(&r2);
             Presentation::Cft {
                 c4: P::sign(&self.holder_sk, &shake::digest(&[&t, &r2]))?,
@@ -206,6 +208,9 @@ impl<P: PqSig> Credential<P> {
     /// show, or the nonce; and `h = SHAKE256(ID || r2)`. Not the encryption
     /// relation: see the module documentation.
     pub fn check(&self, show: &Show<P::Signature>) -> bool {
+        if show.now_ms >= 1 << TS_BITS || show.max_birth_ms >= 1 << TS_BITS {
+            return false;
+        }
         let ts = |slot: usize| read_timestamp(&self.attrs[slot]);
         let (Some(birth), Some(from), Some(until)) =
             (ts(SLOT_BIRTH), ts(SLOT_VALID_FROM), ts(SLOT_VALID_UNTIL))
@@ -213,8 +218,15 @@ impl<P: PqSig> Credential<P> {
             return false;
         };
         let s = id_slot(self.cft);
-        let id = id_of::<P>(&self.holder_pk);
-        let holder_signed = match &show.presentation {
+        if birth > show.max_birth_ms
+            || from > show.now_ms
+            || show.now_ms > until
+            || self.attrs[s][..] != self.holder_id[..ATTR_BYTES]
+            || self.attrs[s + 1][..] != self.holder_id[ATTR_BYTES..]
+        {
+            return false;
+        }
+        let holder_ok = match &show.presentation {
             Presentation::Cft {
                 rid,
                 verifier,
@@ -223,29 +235,18 @@ impl<P: PqSig> Credential<P> {
                 c4,
                 ..
             } => {
-                let t = shake::event_tag(show.now_ms, rid, verifier);
                 self.cft
-                    && P::verify(&self.holder_pk, &shake::digest(&[&t, r2]), c4)
-                    && *h == shake::digest(&[&id, r2])
+                    && *h == shake::digest(&[&self.holder_id, r2])
+                    && {
+                        let t = shake::event_tag(show.now_ms, rid, verifier);
+                        P::verify(&self.holder_pk, &shake::digest(&[&t, r2]), c4)
+                    }
             }
             Presentation::NoCft { nonce, sig } => {
                 !self.cft && P::verify(&self.holder_pk, nonce, sig)
             }
         };
-        P::verify(&self.issuer_pk, &self.digest(), &self.signature)
-            && show.now_ms < 1 << TS_BITS
-            && show.max_birth_ms < 1 << TS_BITS
-            && birth <= show.max_birth_ms
-            && from <= show.now_ms
-            && show.now_ms <= until
-            && self.attrs[s][..] == id[..ATTR_BYTES]
-            && self.attrs[s + 1][..] == id[ATTR_BYTES..]
-            && holder_signed
-    }
-
-    /// Leaf `i`: `SHAKE256(be32(i) || attribute i)`.
-    pub fn leaf(&self, i: usize) -> Digest {
-        leaf(i, &self.attrs[i])
+        holder_ok && P::verify(&self.issuer_pk, &self.digest(), &self.signature)
     }
 
     /// The credential digest the issuer signs.
@@ -263,9 +264,11 @@ pub fn leaf(i: usize, attribute: &Attribute) -> Digest {
 
 /// `D = SHAKE256(leaf 0 || ... || leaf 31)`.
 pub fn digest(attrs: &[Attribute; NUM_ATTRS]) -> Digest {
-    let leaves: Vec<Digest> = attrs.iter().enumerate().map(|(i, a)| leaf(i, a)).collect();
-    let parts: Vec<&[u8]> = leaves.iter().map(|l| l.as_slice()).collect();
-    shake::digest(&parts)
+    let mut hasher = shake::Hasher::new();
+    for (i, attr) in attrs.iter().enumerate() {
+        hasher.update(&leaf(i, attr));
+    }
+    hasher.finalize_digest()
 }
 
 #[cfg(test)]

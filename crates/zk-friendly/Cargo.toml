@@ -20,6 +20,11 @@ classical = [
     "dep:ark-ec",
     "dep:ark-ff",
     "dep:babyjub",
+    "dep:bench-core",
+    "dep:clap",
+    "dep:regex",
+    "dep:serde",
+    "dep:serde_json",
     "dep:sha2",
 ]
 # Issuer and C4 signature under pq: ML-DSA by default, SLH-DSA with this
@@ -58,11 +63,11 @@ ark-bn254 = { workspace = true, optional = true }
 ark-ec = { workspace = true, optional = true }
 ark-ff = { workspace = true, optional = true }
 babyjub = { workspace = true, optional = true }
-bench-core.workspace = true
-clap.workspace = true
+bench-core = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
 rand.workspace = true
-regex.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+regex = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 pqc = { workspace = true, optional = true }

@@ -8,11 +8,9 @@
 use bench_core::stats::{self, P95};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::sync::OnceLock;
 
 use anyhow::{bail, Result};
 use clap::Parser;
-use regex::Regex;
 use serde::Serialize;
 
 use bench_core::report;
@@ -76,43 +74,32 @@ enum Kind {
 }
 
 fn parse_bench_name(name: &str) -> Option<BenchName> {
-    static COMBINED: OnceLock<Regex> = OnceLock::new();
-    static SPLIT: OnceLock<Regex> = OnceLock::new();
-
-    let combined = COMBINED.get_or_init(|| {
-        Regex::new(r"^BM_AttrSigCombined_(Flat|Merkle)/(\d+)/(\d+)$").expect("valid regex")
-    });
-    let split = SPLIT.get_or_init(|| {
-        Regex::new(r"^BM_AttrSig(Prover|Verifier)_(Flat|Merkle)/(\d+)/(\d+)$").expect("valid regex")
-    });
-
-    let mode = |s: &str| {
-        if s == "Merkle" {
-            Mode::Merkle
-        } else {
-            Mode::Flat
-        }
+    let rest = name.strip_prefix("BM_AttrSig")?;
+    let (kind, rest) = if let Some(r) = rest.strip_prefix("Combined_") {
+        (Kind::Combined, r)
+    } else if let Some(r) = rest.strip_prefix("Prover_") {
+        (Kind::Prover, r)
+    } else if let Some(r) = rest.strip_prefix("Verifier_") {
+        (Kind::Verifier, r)
+    } else {
+        return None;
     };
-
-    if let Some(caps) = combined.captures(name) {
-        return Some(BenchName {
-            kind: Kind::Combined,
-            mode: mode(&caps[1]),
-            n: caps[2].parse().ok()?,
-            k: caps[3].parse().ok()?,
-        });
+    let (mode, rest) = if let Some(r) = rest.strip_prefix("Merkle/") {
+        (Mode::Merkle, r)
+    } else if let Some(r) = rest.strip_prefix("Flat/") {
+        (Mode::Flat, r)
+    } else {
+        return None;
+    };
+    let (n_str, k_str) = rest.split_once('/')?;
+    if !n_str.bytes().all(|b| b.is_ascii_digit()) || !k_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-
-    let caps = split.captures(name)?;
     Some(BenchName {
-        kind: if &caps[1] == "Prover" {
-            Kind::Prover
-        } else {
-            Kind::Verifier
-        },
-        mode: mode(&caps[2]),
-        n: caps[3].parse().ok()?,
-        k: caps[4].parse().ok()?,
+        kind,
+        mode,
+        n: n_str.parse().ok()?,
+        k: k_str.parse().ok()?,
     })
 }
 
@@ -293,23 +280,14 @@ fn regex_alternation(values: &[usize]) -> String {
     sorted.join("|")
 }
 
-fn sorted_unique(values: &[usize]) -> Vec<usize> {
-    values
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
 fn main() -> Result<()> {
     let args = Args::parse();
     let common = args.common;
 
-    let totals = sorted_unique(&args.totals);
-    let used = sorted_unique(&args.used);
-    let total_set: BTreeSet<usize> = totals.iter().copied().collect();
-    let used_set: BTreeSet<usize> = used.iter().copied().collect();
+    let total_set: BTreeSet<usize> = args.totals.into_iter().collect();
+    let used_set: BTreeSet<usize> = args.used.into_iter().collect();
+    let totals: Vec<usize> = total_set.iter().copied().collect();
+    let used: Vec<usize> = used_set.iter().copied().collect();
 
     let bin = runner::resolve_bin(
         common.bin.clone(),
@@ -358,8 +336,9 @@ fn main() -> Result<()> {
         );
         println!("Filter: {filter}  (env BENCH_FILTER)");
         println!(
-            "Metric: {:?}   min_time: {}  (env BENCH_METRIC, BENCH_MIN_TIME)",
-            common.metric, common.min_time
+            "Metric: {}   min_time: {}  (env BENCH_METRIC, BENCH_MIN_TIME)",
+            common.metric.as_str(),
+            common.min_time
         );
         println!("Output: {}  (--out / BENCH_OUT)", out_dir.display());
         println!("Warm-up: {}", Common::describe_warmup());
@@ -395,6 +374,12 @@ fn main() -> Result<()> {
         "prove_ns / verify_ns counters (wall clock)"
     };
 
+    if samples.is_empty() {
+        bail!(
+            "No benchmark data parsed (check the filter against the n/k registered in the binary)."
+        );
+    }
+
     if common.verbose {
         println!("\n-- Per-benchmark sample stats (all matching runs) --");
         for ((mode, n, k), s) in &samples {
@@ -413,8 +398,8 @@ fn main() -> Result<()> {
         meta: Meta {
             kind: "longfellow",
             n: common.repetitions,
-            totals: totals.clone(),
-            used: used.clone(),
+            totals,
+            used,
             timestamp_iso: time::iso8601_now(),
         },
         merkle,
@@ -423,12 +408,6 @@ fn main() -> Result<()> {
     let written = report::write(&out_dir, &report)?;
     if !common.compact {
         println!("Summary written: {}", written.display());
-    }
-
-    if samples.is_empty() {
-        bail!(
-            "No benchmark data parsed (check the filter against the n/k registered in the binary)."
-        );
     }
     if let Some(code) = exit_code.filter(|c| *c != 0) {
         eprintln!(

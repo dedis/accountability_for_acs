@@ -1,5 +1,4 @@
-//! ISO 8601 UTC timestamps, replacing `new Date().toISOString()`, and the
-//! millisecond stopwatch the benchmark loops share.
+//! ISO 8601 UTC timestamps and the millisecond stopwatch shared by benchmark loops.
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,11 +14,6 @@ pub fn iso8601_now() -> String {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     iso8601_from_unix_millis(millis as i128)
-}
-
-/// The same instant with `:` replaced by `-`, for use in file names.
-pub fn iso8601_now_for_filename() -> String {
-    iso8601_now().replace(':', "-")
 }
 
 fn iso8601_from_unix_millis(millis: i128) -> String {
@@ -64,10 +58,5 @@ mod tests {
             iso8601_from_unix_millis(1_709_164_800_123),
             "2024-02-29T00:00:00.123Z"
         );
-    }
-
-    #[test]
-    fn filename_form_has_no_colons() {
-        assert!(!iso8601_now_for_filename().contains(':'));
     }
 }

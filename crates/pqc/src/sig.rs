@@ -44,6 +44,7 @@ pub trait PqSig {
     const SIG_LEN: usize;
 
     type PublicKey: Clone + Send + Sync;
+    type PublicKeyBytes: AsRef<[u8]> + PartialEq + std::fmt::Debug;
     type SigningKey: Send + Sync;
     type Signature: AsRef<[u8]> + Send;
 
@@ -51,7 +52,7 @@ pub trait PqSig {
     fn sign(sk: &Self::SigningKey, msg: &[u8]) -> Result<Self::Signature>;
     fn verify(pk: &Self::PublicKey, msg: &[u8], sig: &Self::Signature) -> bool;
     /// The encoded public key (FIPS 204 `pkEncode`, FIPS 205 `PK.seed || PK.root`).
-    fn public_key_bytes(pk: &Self::PublicKey) -> Vec<u8>;
+    fn public_key_bytes(pk: &Self::PublicKey) -> Self::PublicKeyBytes;
 }
 
 /// ML-DSA parameter set `K`.
@@ -69,6 +70,7 @@ macro_rules! pq_sig {
             const SIG_LEN: usize = $module::SIG_LEN;
 
             type PublicKey = $module::PublicKey;
+            type PublicKeyBytes = [u8; $module::PK_LEN];
             type SigningKey = $module::PrivateKey;
             type Signature = [u8; $module::SIG_LEN];
 
@@ -85,8 +87,8 @@ macro_rules! pq_sig {
                 $krate::traits::Verifier::verify(pk, msg, sig, CONTEXT)
             }
 
-            fn public_key_bytes(pk: &Self::PublicKey) -> Vec<u8> {
-                $krate::traits::SerDes::into_bytes(pk.clone()).to_vec()
+            fn public_key_bytes(pk: &Self::PublicKey) -> Self::PublicKeyBytes {
+                $krate::traits::SerDes::into_bytes(pk.clone())
             }
         }
     };

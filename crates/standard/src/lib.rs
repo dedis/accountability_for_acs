@@ -15,12 +15,11 @@ pub mod sign;
 
 /// The hash in the credential circuits and in Longfellow's proof system:
 /// SHA-256, or SHAKE256 (48-byte output) with the `pq` feature.
-#[cfg(not(feature = "pq"))]
-pub const HASH: &str = "SHA-256";
-/// The hash in the credential circuits and in Longfellow's proof system:
-/// SHA-256, or SHAKE256 (48-byte output) with the `pq` feature.
-#[cfg(feature = "pq")]
-pub const HASH: &str = "SHAKE256";
+pub const HASH: &str = if cfg!(feature = "pq") {
+    "SHAKE256"
+} else {
+    "SHA-256"
+};
 
 /// Path of a classical EC credential benchmark binary under the Longfellow build
 /// tree (`circuits/tests/ec/<name>_test`). Used when built without `pq`.

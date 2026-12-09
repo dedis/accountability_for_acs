@@ -73,8 +73,18 @@ pub type Poly = [u32; N];
 /// `K` polynomials.
 pub type Vector = [Poly; K];
 
-/// `zetas[k] = 1753^BitRev8(k) mod q` (FIPS 204, Appendix B).
-const ZETAS: [u32; N] = {
+/// `q^-1 mod 2^32` for Montgomery reduction (FIPS 204).
+const QINV: u32 = 58_728_449;
+const _: () = assert!(Q.wrapping_mul(QINV) == 1);
+/// `2^32 mod q`.
+const R_MOD_Q: u32 = ((1u64 << 32) % Q as u64) as u32;
+/// `2^64 mod q`, converts a Montgomery-reduced product back to standard form.
+const R2_MOD_Q: u32 = ((R_MOD_Q as u64 * R_MOD_Q as u64) % Q as u64) as u32;
+/// `256^-1 * 2^32 mod q`, for the inverse NTT scaling pass.
+const INV_N_MONT: u32 = ((8_347_681u64 * R_MOD_Q as u64) % Q as u64) as u32;
+
+/// `zetas[k] = 1753^BitRev8(k) * 2^32 mod q` in Montgomery form (FIPS 204, Appendix B).
+const ZETAS_MONT: [u32; N] = {
     let mut z = [0u32; N];
     let mut k = 0;
     while k < N {
@@ -93,7 +103,7 @@ const ZETAS: [u32; N] = {
             base = base * base % Q as u64;
             e >>= 1;
         }
-        z[k] = acc as u32;
+        z[k] = (acc * R_MOD_Q as u64 % Q as u64) as u32;
         k += 1;
     }
     z
@@ -125,15 +135,26 @@ fn sub(a: u32, b: u32) -> u32 {
     reduce_once(a + Q - b)
 }
 
-/// `floor(2^64 / q)`, for Barrett reduction.
-const BARRETT: u128 = (1u128 << 64) / Q as u128;
+/// Constant-time Montgomery reduction: returns `x * 2^-32 mod q` in `[0, q)`
+/// for every `x < q * 2^32`.
+#[inline]
+fn mont_reduce(x: u64) -> u32 {
+    let t = (x as u32).wrapping_mul(QINV);
+    let hi = (x.wrapping_sub(u64::from(t) * u64::from(Q)) >> 32) as i32;
+    hi.wrapping_add((Q as i32) & (hi >> 31)) as u32
+}
 
+/// Reduces a `u64` accumulator (`< q * 2^32`, e.g. sum of up to `K` products)
+/// into `[0, q)` using two 64-bit Montgomery reductions.
+#[inline]
+fn reduce_u64(x: u64) -> u32 {
+    mont_reduce(u64::from(mont_reduce(x)) * u64::from(R2_MOD_Q))
+}
+
+#[cfg(test)]
 #[inline]
 fn mul(a: u32, b: u32) -> u32 {
-    // x < 2^46, so the quotient estimate is at most 1 too small.
-    let x = u64::from(a) * u64::from(b);
-    let quotient = ((u128::from(x) * BARRETT) >> 64) as u64;
-    reduce_once((x - quotient * u64::from(Q)) as u32)
+    reduce_u64(u64::from(a) * u64::from(b))
 }
 
 /// Number-theoretic transform in place (FIPS 204, Algorithm 41).
@@ -144,9 +165,9 @@ pub fn ntt(w: &mut Poly) {
         let mut start = 0;
         while start < N {
             m += 1;
-            let z = ZETAS[m];
+            let z = u64::from(ZETAS_MONT[m]);
             for j in start..start + len {
-                let t = mul(z, w[j + len]);
+                let t = mont_reduce(z * u64::from(w[j + len]));
                 w[j + len] = sub(w[j], t);
                 w[j] = add(w[j], t);
             }
@@ -164,11 +185,11 @@ pub fn inv_ntt(w: &mut Poly) {
         let mut start = 0;
         while start < N {
             m -= 1;
-            let z = Q - ZETAS[m];
+            let z = u64::from(Q - ZETAS_MONT[m]);
             for j in start..start + len {
                 let t = w[j];
                 w[j] = add(t, w[j + len]);
-                w[j + len] = mul(z, sub(t, w[j + len]));
+                w[j + len] = mont_reduce(z * u64::from(sub(t, w[j + len])));
             }
             start += 2 * len;
         }
@@ -176,15 +197,33 @@ pub fn inv_ntt(w: &mut Poly) {
     }
     // 256^-1 mod q.
     for x in w.iter_mut() {
-        *x = mul(*x, 8_347_681);
+        *x = mont_reduce(u64::from(*x) * u64::from(INV_N_MONT));
     }
 }
 
-/// `acc += a o b` in the NTT domain.
-fn mul_acc(acc: &mut Poly, a: &Poly, b: &Poly) {
+/// Accumulates `acc[i] += a[i] * b[i]` in unreduced `u64` (up to `K <= 7` terms
+/// fit well below `q * 2^32`, so modular reduction runs once per inner product).
+#[inline]
+fn mul_acc_u64(acc: &mut [u64; N], a: &Poly, b: &Poly) {
     for ((x, &y), &z) in acc.iter_mut().zip(a).zip(b) {
-        *x = add(*x, mul(y, z));
+        *x += u64::from(y) * u64::from(z);
     }
+}
+
+/// Reduces an unreduced `u64` inner product to `[0, q)` per coefficient.
+#[inline]
+fn finish_acc(acc: &[u64; N]) -> Poly {
+    std::array::from_fn(|i| reduce_u64(acc[i]))
+}
+
+/// Feeds a polynomial's coefficients (little-endian `u32`) into a SHAKE256
+/// hasher in one 1 KiB block instead of 256 four-byte updates.
+fn update_poly(xof: &mut sha3::Shake256, poly: &Poly) {
+    let mut buf = [0u8; N * 4];
+    for (chunk, &x) in buf.chunks_exact_mut(4).zip(poly) {
+        chunk.copy_from_slice(&x.to_le_bytes());
+    }
+    xof.update(&buf);
 }
 
 fn add_assign(a: &mut Poly, b: &Poly) {
@@ -206,43 +245,54 @@ fn centered(v: u32) -> u32 {
     x.wrapping_add(Q & sign_mask(x))
 }
 
-/// Random draws of [`small`] and [`uniform`] before they stop. Which draws
-/// are rejected does not depend on the value returned.
+/// Random draws of [`small_poly`] and [`uniform_poly`] before they stop. Which
+/// draws are rejected does not depend on the value returned.
 const MAX_DRAWS: usize = 32;
 
-/// Uniform in `[-ETA, ETA]`, as an integer modulo `q`: a random byte below the largest multiple of `2 ETA + 1`. At most 4 of 256 bytes
-/// are rejected, so [`MAX_DRAWS`] rejections occur with probability below
-/// `2^-192`.
-fn small<R: Rng + CryptoRng + ?Sized>(rng: &mut R) -> u32 {
-    const RANGE: u32 = 2 * ETA + 1;
-    for _ in 0..MAX_DRAWS {
-        let b = u32::from(rng.gen::<u8>());
-        if b < 256 - 256 % RANGE {
-            return centered(b % RANGE);
-        }
-    }
-    panic!("the random generator gave {MAX_DRAWS} rejected bytes in a row")
-}
-
-/// Uniform modulo `q`: 23 random bits below `q`. 8191 of `2^23` values are
-/// rejected, so [`MAX_DRAWS`] rejections occur with probability below
-/// `2^-320`.
-fn uniform<R: Rng + CryptoRng + ?Sized>(rng: &mut R) -> u32 {
-    for _ in 0..MAX_DRAWS {
-        let x = rng.gen::<u32>() & 0x7f_ffff;
-        if x < Q {
-            return x;
-        }
-    }
-    panic!("the random generator gave {MAX_DRAWS} rejected values in a row")
-}
-
+/// Batch-samples a polynomial with coefficients uniform in `[-ETA, ETA]`.
 fn small_poly<R: Rng + CryptoRng + ?Sized>(rng: &mut R) -> Poly {
-    std::array::from_fn(|_| small(rng))
+    const RANGE: u32 = 2 * ETA + 1;
+    const LIMIT: u32 = 256 - 256 % RANGE;
+    let mut p = [0u32; N];
+    let mut buf = [0u8; N + 32];
+    let mut i = 0;
+    for _ in 0..MAX_DRAWS {
+        rng.fill_bytes(&mut buf);
+        for &b in &buf {
+            let b = u32::from(b);
+            if b < LIMIT {
+                p[i] = centered(b % RANGE);
+                i += 1;
+                if i == N {
+                    buf.zeroize();
+                    return p;
+                }
+            }
+        }
+    }
+    panic!("the random generator failed to fill a small polynomial in {MAX_DRAWS} draws")
 }
 
+/// Batch-samples a polynomial with coefficients uniform in `[0, q)`.
 fn uniform_poly<R: Rng + CryptoRng + ?Sized>(rng: &mut R) -> Poly {
-    std::array::from_fn(|_| uniform(rng))
+    let mut p = [0u32; N];
+    let mut buf = [0u8; (N + 16) * 3];
+    let mut i = 0;
+    for _ in 0..MAX_DRAWS {
+        rng.fill_bytes(&mut buf);
+        for b in buf.chunks_exact(3) {
+            let x = u32::from(b[2] & 0x7f) << 16 | u32::from(b[1]) << 8 | u32::from(b[0]);
+            if x < Q {
+                p[i] = x;
+                i += 1;
+                if i == N {
+                    buf.zeroize();
+                    return p;
+                }
+            }
+        }
+    }
+    panic!("the random generator failed to fill a uniform polynomial in {MAX_DRAWS} draws")
 }
 
 /// SHAKE128 blocks read per polynomial of `A`, as `lwe.h`
@@ -290,11 +340,13 @@ pub fn expand_a(seed: &[u8; 32]) -> Result<Matrix> {
 /// `A_hat S_hat + NTT(E)` for one slot, in the NTT domain.
 fn a_times(a: &Matrix, s_hat: &Vector, e: &Vector) -> Vector {
     std::array::from_fn(|row| {
-        let mut acc = ntt_of(&e[row]);
+        let mut acc = [0u64; N];
         for col in 0..K {
-            mul_acc(&mut acc, &a[row][col], &s_hat[col]);
+            mul_acc_u64(&mut acc, &a[row][col], &s_hat[col]);
         }
-        acc
+        let mut out = finish_acc(&acc);
+        add_assign(&mut out, &ntt_of(&e[row]));
+        out
     })
 }
 
@@ -320,8 +372,8 @@ impl Contribution {
         let mut xof = sha3::Shake256::default();
         xof.update(seed);
         xof.update(&(who as u64).to_le_bytes());
-        for x in self.t_hat.iter().flatten().flatten() {
-            xof.update(&x.to_le_bytes());
+        for poly in self.t_hat.iter().flatten() {
+            update_poly(&mut xof, poly);
         }
         let mut out = [0u8; DIGEST_BYTES];
         xof.finalize_xof().read(&mut out);
@@ -381,6 +433,16 @@ impl PublicKey {
         contributions: &[Contribution; PARTIES],
         commitments: &[Digest; PARTIES],
     ) -> Result<Self> {
+        Self::from_expanded(seed, expand_a(seed)?, contributions, commitments)
+    }
+
+    /// Same as [`Self::new`], reusing an already-expanded `A = ExpandA(seed)`.
+    pub fn from_expanded(
+        seed: &[u8; 32],
+        a: Matrix,
+        contributions: &[Contribution; PARTIES],
+        commitments: &[Digest; PARTIES],
+    ) -> Result<Self> {
         for (who, (c, h)) in contributions.iter().zip(commitments).enumerate() {
             ensure!(
                 c.commitment(seed, who) == *h,
@@ -395,10 +457,7 @@ impl PublicKey {
                 }
             }
         }
-        Ok(Self {
-            a: expand_a(seed)?,
-            t_hat,
-        })
+        Ok(Self { a, t_hat })
     }
 }
 
@@ -417,8 +476,8 @@ impl Ciphertext {
     /// ciphertext's identity in an opening log.
     pub fn digest(&self) -> Digest {
         let mut xof = sha3::Shake256::default();
-        for x in self.u.iter().chain(self.v.iter()).flatten() {
-            xof.update(&x.to_le_bytes());
+        for poly in self.u.iter().chain(self.v.iter()) {
+            update_poly(&mut xof, poly);
         }
         let mut out = [0u8; DIGEST_BYTES];
         xof.finalize_xof().read(&mut out);
@@ -458,25 +517,27 @@ fn encrypt_with(
 ) -> Ciphertext {
     let mut r_hat: Vector = std::array::from_fn(|c| ntt_of(&r[c]));
     let u = Box::new(std::array::from_fn(|i| {
-        let mut acc = [0u32; N];
+        let mut acc = [0u64; N];
         for (c, r) in r_hat.iter().enumerate() {
-            mul_acc(&mut acc, &pk.a[c][i], r);
+            mul_acc_u64(&mut acc, &pk.a[c][i], r);
         }
-        inv_ntt(&mut acc);
-        add_assign(&mut acc, &e1[i]);
-        acc
+        let mut out = finish_acc(&acc);
+        inv_ntt(&mut out);
+        add_assign(&mut out, &e1[i]);
+        out
     }));
     let v = Box::new(std::array::from_fn(|j| {
-        let mut acc = [0u32; N];
+        let mut acc = [0u64; N];
         for (t, r) in pk.t_hat[j].iter().zip(&r_hat) {
-            mul_acc(&mut acc, t, r);
+            mul_acc_u64(&mut acc, t, r);
         }
-        inv_ntt(&mut acc);
-        add_assign(&mut acc, &e2[j]);
-        for (k, x) in acc.iter_mut().enumerate() {
+        let mut out = finish_acc(&acc);
+        inv_ntt(&mut out);
+        add_assign(&mut out, &e2[j]);
+        for (k, x) in out.iter_mut().enumerate() {
             *x = add(*x, (Q / 2) & 0u32.wrapping_sub(bit(m, j * N + k)));
         }
-        acc
+        out
     }));
     r_hat.zeroize();
     Ciphertext { u, v }
@@ -504,17 +565,27 @@ impl Share {
     /// with `first` set (exactly one), `-<s_i, U>` for the others.
     pub fn decrypt(&self, ct: &Ciphertext, first: bool) -> DecryptionShare {
         let u_hat: Vector = std::array::from_fn(|c| ntt_of(&ct.u[c]));
-        DecryptionShare(Box::new(std::array::from_fn(|j| {
-            let mut acc = [0u32; N];
+        let mut out = Box::new([[0u32; N]; SLOTS]);
+        for j in 0..SLOTS {
+            let mut acc = [0u64; N];
             for (s, u) in self.s_hat[j].iter().zip(&u_hat) {
-                mul_acc(&mut acc, s, u);
+                mul_acc_u64(&mut acc, s, u);
             }
-            inv_ntt(&mut acc);
-            let base = if first { ct.v[j] } else { [0u32; N] };
-            let share = std::array::from_fn(|k| sub(base[k], acc[k]));
+            let mut inner = finish_acc(&acc);
             acc.zeroize();
-            share
-        })))
+            inv_ntt(&mut inner);
+            if first {
+                for ((dst, &v), &x) in out[j].iter_mut().zip(&ct.v[j]).zip(&inner) {
+                    *dst = sub(v, x);
+                }
+            } else {
+                for (dst, &x) in out[j].iter_mut().zip(&inner) {
+                    *dst = sub(0, x);
+                }
+            }
+            inner.zeroize();
+        }
+        DecryptionShare(out)
     }
 
     /// One authority's deal of a refresh: [`PARTIES`] uniform shares of zero,
@@ -653,24 +724,33 @@ mod tests {
     #[test]
     fn samplers_are_uniform_over_their_range() {
         let mut rng = StdRng::seed_from_u64(7);
-        const DRAWS: usize = 90_000;
+        const POLYS: usize = 360;
+        const DRAWS: usize = POLYS * N;
         let range = (2 * ETA + 1) as usize;
         let mut counts = vec![0usize; range];
-        for _ in 0..DRAWS {
-            let x = small(&mut rng);
-            let v = (x + ETA) % Q;
-            assert!(v < range as u32, "small gave {x}");
-            counts[v as usize] += 1;
+        for _ in 0..POLYS {
+            for x in small_poly(&mut rng) {
+                let v = (x + ETA) % Q;
+                assert!(v < range as u32, "small_poly gave {x}");
+                counts[v as usize] += 1;
+            }
         }
         // Each count is within 5% of DRAWS / range, at least 5 standard
         // deviations.
         for (v, &c) in counts.iter().enumerate() {
             assert!(c.abs_diff(DRAWS / range) * 20 <= DRAWS / range, "{v}: {c}");
         }
-        let draws: Vec<u32> = (0..DRAWS).map(|_| uniform(&mut rng)).collect();
-        assert!(draws.iter().all(|&x| x < Q));
-        assert!(draws.iter().any(|&x| x < Q / 100));
-        assert!(draws.iter().any(|&x| x > Q - Q / 100));
+        let mut min_u = u32::MAX;
+        let mut max_u = 0u32;
+        for _ in 0..POLYS {
+            for x in uniform_poly(&mut rng) {
+                assert!(x < Q);
+                min_u = min_u.min(x);
+                max_u = max_u.max(x);
+            }
+        }
+        assert!(min_u < Q / 100);
+        assert!(max_u > Q - Q / 100);
     }
 
     #[test]
@@ -806,12 +886,13 @@ mod tests {
     /// `third_party/longfellow-zk/lib/circuits/tests/pq/ml_dsa/ml_dsa_shared.h`.
     #[test]
     fn zetas_match_the_ml_dsa_table() {
-        assert_eq!(ZETAS[0], 1);
-        assert_eq!(ZETAS[1], 4_808_194);
-        assert_eq!(ZETAS[2], 3_765_607);
-        assert_eq!(ZETAS[3], 3_761_513);
-        assert_eq!(ZETAS[254], 1_054_478);
-        assert_eq!(ZETAS[255], 7_648_983);
+        let zeta = |k: usize| mont_reduce(u64::from(ZETAS_MONT[k]));
+        assert_eq!(zeta(0), 1);
+        assert_eq!(zeta(1), 4_808_194);
+        assert_eq!(zeta(2), 3_765_607);
+        assert_eq!(zeta(3), 3_761_513);
+        assert_eq!(zeta(254), 1_054_478);
+        assert_eq!(zeta(255), 7_648_983);
     }
 
     #[test]
@@ -819,8 +900,9 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(1);
         let a = uniform_poly(&mut rng);
         let b = uniform_poly(&mut rng);
-        let mut p = [0u32; N];
-        mul_acc(&mut p, &ntt_of(&a), &ntt_of(&b));
+        let mut acc = [0u64; N];
+        mul_acc_u64(&mut acc, &ntt_of(&a), &ntt_of(&b));
+        let mut p = finish_acc(&acc);
         inv_ntt(&mut p);
         assert_eq!(p, negacyclic(&a, &b));
         let mut back = ntt_of(&a);

@@ -14,7 +14,6 @@
 //! party certificates of `Scripts/setup-ssl.sh 3`).
 
 use std::collections::HashSet;
-use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -23,15 +22,16 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 
 use bench_core::time;
-use pqc::lwe::{self, DecryptionShare, MSG_BYTES, N, SLOTS};
+use pqc::lwe;
 use revocation::csv;
 use revocation::env;
-use revocation::lwe_cft::{self, Authorities, Batch, Selected, JUDGE, NGO, POLICE};
-use revocation::mpc_runner;
+use revocation::lwe_cft::{
+    self, Authorities, Batch, Id, Selected, ID_BYTES, JUDGE, MSG_WORDS, NGO, POLICE,
+};
+use revocation::mpc_runner::{self, opt_str};
 use revocation::paths;
 
 const MPC_PROGRAM: &str = "lwe_link_decrypt";
-const WORDS: usize = MSG_BYTES / 4;
 
 const CSV_HEADERS: [&str; 20] = [
     "ts",
@@ -59,28 +59,6 @@ const CSV_HEADERS: [&str; 20] = [
 // Party p of the MPC is authority p.
 const _: () = assert!(POLICE == 0 && JUDGE == 1 && NGO == 2);
 
-/// Formats one authority's shares for the entire batch into a pre-sized string.
-/// `mpc_runner::run_for` zeroizes it after the MPC finishes.
-fn party_batch_input(shares: &[DecryptionShare]) -> String {
-    let mut body = String::with_capacity(shares.len() * SLOTS * N * 8);
-    for share in shares {
-        for x in share.coefficients().iter().flatten() {
-            write!(body, "{x} ").expect("writing to a String");
-        }
-    }
-    body
-}
-
-/// Decodes 24 little-endian 32-bit words into the 96-byte message `ID || r2`.
-fn message_of(words: &[u64]) -> Result<[u8; MSG_BYTES]> {
-    let mut m = [0u8; MSG_BYTES];
-    for (chunk, &w) in m.as_chunks_mut::<4>().0.iter_mut().zip(words) {
-        let w = u32::try_from(w).context("revealed word above 32 bits")?;
-        chunk.copy_from_slice(&w.to_le_bytes());
-    }
-    Ok(m)
-}
-
 struct Scenario {
     iter: usize,
     num_cfts: usize,
@@ -99,12 +77,8 @@ fn run_once(s: &Scenario, rng: &mut StdRng) -> Result<()> {
 
     let timed = |who: usize| {
         let t0 = Instant::now();
-        let shares: Vec<DecryptionShare> = batch
-            .cfts
-            .iter()
-            .map(|c| authorities.decryption_share(who, &c.ct))
-            .collect();
-        (shares, t0.elapsed().as_secs_f64() * 1e3)
+        let shares = lwe_cft::shares_of(&authorities, &batch.cfts, who);
+        (shares, time::elapsed_ms(t0))
     };
     let (police, police_ms) = timed(POLICE);
     let (judge, judge_ms) = timed(JUDGE);
@@ -118,26 +92,26 @@ fn run_once(s: &Scenario, rng: &mut StdRng) -> Result<()> {
     )?;
 
     let inputs = vec![
-        party_batch_input(&police),
-        party_batch_input(&judge),
-        party_batch_input(&ngo),
+        lwe_cft::format_shares(&police),
+        lwe_cft::format_shares(&judge),
+        lwe_cft::format_shares(&ngo),
     ];
     let mpc_start = Instant::now();
     let output = mpc_runner::run(&s.spdz_path, &full_name, inputs)?;
-    let mpc_wall_ms = mpc_start.elapsed().as_secs_f64() * 1e3;
+    let mpc_wall_ms = time::elapsed_ms(mpc_start);
 
     let stats =
         mpc_runner::parse_spdz_stats(&format!("{}\n{}", output.stdout[0], output.stderr[0]));
 
     let predicates = mpc_runner::parse_predicates(&output.stdout[0], s.num_cfts)?;
-    let rows = mpc_runner::parse_rows(&output.stdout[0], "cft", s.num_cfts, WORDS)?;
+    let rows = mpc_runner::parse_rows(&output.stdout[0], "cft", s.num_cfts, MSG_WORDS)?;
     for (party, out) in output.stdout.iter().enumerate().skip(1) {
         ensure!(
             mpc_runner::parse_predicates(out, s.num_cfts)? == predicates,
             "party {party} printed different predicates than party 0"
         );
         ensure!(
-            mpc_runner::parse_rows(out, "cft", s.num_cfts, WORDS)? == rows,
+            mpc_runner::parse_rows(out, "cft", s.num_cfts, MSG_WORDS)? == rows,
             "party {party} printed different messages than party 0"
         );
     }
@@ -145,7 +119,7 @@ fn run_once(s: &Scenario, rng: &mut StdRng) -> Result<()> {
     let flagged = predicates.iter().filter(|&&keep| keep).count();
     let log = &mut authorities.log;
     let integrity_start = Instant::now();
-    let mut revealed = HashSet::new();
+    let mut revealed: HashSet<Id> = HashSet::new();
     for (i, ((((cft, &keep), words), p), (j, n))) in batch
         .cfts
         .iter()
@@ -165,7 +139,7 @@ fn run_once(s: &Scenario, rng: &mut StdRng) -> Result<()> {
         if !log.admit(cft)? {
             continue;
         }
-        let m = message_of(words)?;
+        let m = lwe_cft::decode_words(words)?;
         let shares = [p, j, n];
         let check = (|| -> Result<()> {
             ensure!(
@@ -183,9 +157,10 @@ fn run_once(s: &Scenario, rng: &mut StdRng) -> Result<()> {
             log.halt();
             return Err(e.context(format!("CFT {i}; openings halted")));
         }
-        revealed.insert(m[..lwe_cft::ID_BYTES].to_vec());
+        let id: Id = m[..ID_BYTES].try_into().expect("ID_BYTES");
+        revealed.insert(id);
     }
-    let integrity_ms = integrity_start.elapsed().as_secs_f64() * 1e3;
+    let integrity_ms = time::elapsed_ms(integrity_start);
 
     if tau == batch.pid_threshold {
         ensure!(
@@ -203,8 +178,6 @@ fn run_once(s: &Scenario, rng: &mut StdRng) -> Result<()> {
         revealed.len()
     );
 
-    let opt_f64 = |v: Option<f64>| v.map_or_else(String::new, |x| x.to_string());
-    let opt_u64 = |v: Option<u64>| v.map_or_else(String::new, |x| x.to_string());
     csv::append(
         &s.csv_path,
         &CSV_HEADERS,
@@ -219,13 +192,13 @@ fn run_once(s: &Scenario, rng: &mut StdRng) -> Result<()> {
             judge_ms.to_string(),
             ngo_ms.to_string(),
             mpc_wall_ms.to_string(),
-            opt_f64(stats.total_ms),
-            opt_f64(stats.online_ms),
-            opt_f64(stats.offline_ms),
-            opt_u64(stats.online_bytes),
-            opt_u64(stats.online_rounds),
-            opt_u64(stats.data_sent_bytes),
-            opt_u64(stats.global_data_sent_bytes),
+            opt_str(stats.total_ms),
+            opt_str(stats.online_ms),
+            opt_str(stats.offline_ms),
+            opt_str(stats.online_bytes),
+            opt_str(stats.online_rounds),
+            opt_str(stats.data_sent_bytes),
+            opt_str(stats.global_data_sent_bytes),
             integrity_ms.to_string(),
             flagged.to_string(),
             revealed.len().to_string(),
@@ -234,27 +207,8 @@ fn run_once(s: &Scenario, rng: &mut StdRng) -> Result<()> {
     Ok(())
 }
 
-/// `CFT_BENCH_NUMS` (comma- or space-separated) wins over `CFT_BENCH_NUM`.
-fn parse_sizes() -> Result<Vec<usize>> {
-    let raw = env::var("CFT_BENCH_NUMS")
-        .or_else(|| env::var("CFT_BENCH_NUM"))
-        .unwrap_or_else(|| "10".to_string());
-    let sizes = raw
-        .split([',', ' ', '\t', '\n'])
-        .filter(|v| !v.is_empty())
-        .map(|v| {
-            v.parse::<usize>()
-                .ok()
-                .filter(|n| *n >= 2)
-                .with_context(|| format!("CFT size {v:?} is not an integer >= 2"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    ensure!(!sizes.is_empty(), "CFT_BENCH_NUMS / CFT_BENCH_NUM is empty");
-    Ok(sizes)
-}
-
 fn main() -> Result<()> {
-    let sizes = parse_sizes()?;
+    let sizes = mpc_runner::parse_sizes(2)?;
     let iterations = env::usize_or("CFT_BENCH_ITERS", 1)?;
     let recurring_pct = env::var("CFT_RECURRING_PCT")
         .map(|v| {

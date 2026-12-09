@@ -21,18 +21,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use bench_core::cli::Out;
-use bench_core::report;
+use bench_core::stats::{fit_depth, DepthFit};
+#[cfg(feature = "pq")]
+use bench_core::stats::{packed_merkle_depth, round_to, BITS_PER_LEAF};
 use standard::paths;
 
 /// Which measure targets the classical scripts build (`LONGFELLOW_HASH`).
 #[cfg(not(feature = "pq"))]
 const LONGFELLOW_HASH: &str = "sha256";
-
-/// Packed depth for a population of 2^29 at 253 bits per leaf.
-const DEPTH_AT_2_29: f64 = 22.0;
-
-#[cfg(feature = "pq")]
-const BITS_PER_LEAF: u32 = 253;
 
 #[derive(Parser)]
 #[command(about = "Communication-cost report for the Longfellow stack")]
@@ -80,16 +76,6 @@ struct Revocation {
 }
 
 #[derive(Serialize)]
-struct DepthFit {
-    formula: String,
-    r2: f64,
-    #[serde(rename = "maxAbsRelErrorPct")]
-    max_abs_rel_error_pct: f64,
-    #[serde(rename = "extrapolated_2_29_d22_bytes")]
-    extrapolated_2_29_d22_bytes: i64,
-}
-
-#[derive(Serialize)]
 struct WithRevocation {
     #[serde(flatten)]
     revocation: Revocation,
@@ -112,66 +98,12 @@ struct Report {
     with_revocation: WithRevocation,
 }
 
-/// Linear fit `|π| ≈ a·d + b` over packed Merkle depth `d`.
 fn fit_vs_depth(rows: &[ScaleRow]) -> Option<DepthFit> {
-    let n = rows.len();
-    if n < 2 {
-        return None;
-    }
-
-    let sum_x: f64 = rows.iter().map(|r| r.merkle_depth).sum();
-    let sum_y: f64 = rows.iter().map(|r| r.serialized_proof_bytes).sum();
-    let sum_xx: f64 = rows.iter().map(|r| r.merkle_depth * r.merkle_depth).sum();
-    let sum_xy: f64 = rows
+    let points: Vec<(f64, f64)> = rows
         .iter()
-        .map(|r| r.merkle_depth * r.serialized_proof_bytes)
-        .sum();
-
-    let n_f = n as f64;
-    let denom = n_f * sum_xx - sum_x * sum_x;
-    if denom == 0.0 {
-        return None;
-    }
-    let a = (n_f * sum_xy - sum_x * sum_y) / denom;
-    let b = (sum_y - a * sum_x) / n_f;
-
-    let mean_y = sum_y / n_f;
-    let mut ss_res = 0.0;
-    let mut ss_tot = 0.0;
-    let mut max_abs_rel = 0.0f64;
-    for row in rows {
-        let err = row.serialized_proof_bytes - (a * row.merkle_depth + b);
-        ss_res += err * err;
-        ss_tot += (row.serialized_proof_bytes - mean_y).powi(2);
-        if row.serialized_proof_bytes > 0.0 {
-            max_abs_rel = max_abs_rel.max(err.abs() / row.serialized_proof_bytes);
-        }
-    }
-
-    Some(DepthFit {
-        formula: format!(
-            "|pi| ≈ {}*d + {} bytes  (~{:.1} KB*d + {:.0} KB)",
-            a.round(),
-            b.round(),
-            a / 1024.0,
-            b / 1024.0
-        ),
-        r2: round_to(
-            if ss_tot == 0.0 {
-                1.0
-            } else {
-                1.0 - ss_res / ss_tot
-            },
-            4,
-        ),
-        max_abs_rel_error_pct: round_to(max_abs_rel * 100.0, 2),
-        extrapolated_2_29_d22_bytes: (a * DEPTH_AT_2_29 + b).round() as i64,
-    })
-}
-
-fn round_to(value: f64, decimals: i32) -> f64 {
-    let scale = 10f64.powi(decimals);
-    (value * scale).round() / scale
+        .map(|r| (r.merkle_depth, r.serialized_proof_bytes))
+        .collect();
+    fit_depth(&points)
 }
 
 #[cfg(not(feature = "pq"))]
@@ -201,14 +133,6 @@ fn run_measure<T: for<'de> Deserialize<'de>>(
     let text = std::fs::read_to_string(json_out)
         .with_context(|| format!("missing {}", json_out.display()))?;
     serde_json::from_str(&text).with_context(|| format!("parse {}", json_out.display()))
-}
-
-#[cfg(feature = "pq")]
-fn packed_merkle_depth(revoc_log2: u32) -> u32 {
-    (1u64 << revoc_log2)
-        .div_ceil(u64::from(BITS_PER_LEAF))
-        .next_power_of_two()
-        .trailing_zeros()
 }
 
 #[cfg(feature = "pq")]
@@ -343,13 +267,13 @@ fn measure_pq(revoc_log2: &[u32]) -> Result<(CftOnly, Revocation)> {
 fn main() -> Result<()> {
     let args = Args::parse();
     let out_dir = args.out.dir(paths::STACK, "communication_size");
-    std::fs::create_dir_all(&out_dir)?;
 
     #[cfg(feature = "pq")]
     let (cft_only, revocation) = measure_pq(&args.revoc_log2)?;
 
     #[cfg(not(feature = "pq"))]
     let (cft_only, revocation) = {
+        std::fs::create_dir_all(&out_dir)?;
         let scales = args
             .revoc_log2
             .iter()
@@ -379,10 +303,13 @@ fn main() -> Result<()> {
             revocation,
         },
     };
-    let written = report::write(&out_dir, &report)?;
+    let pretty = serde_json::to_string_pretty(&report)?;
+    std::fs::create_dir_all(&out_dir)?;
+    let written = out_dir.join("summary.json");
+    std::fs::write(&written, format!("{pretty}\n"))?;
 
     println!("\n=== communication-size summary ===");
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    println!("{pretty}");
     println!("\nWrote {}", written.display());
     Ok(())
 }

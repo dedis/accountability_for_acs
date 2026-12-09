@@ -3,7 +3,7 @@
 
 For each of the six signatures (ML-DSA-65/87, SLH-DSA-SHAKE-192s/256s,
 192f/256f), builds the standard image once with its Cargo features, then
-runs standard_pq_prove_verify and standard_pq_prove_verify_no_cft through
+runs standard_prove_verify and standard_prove_verify_no_cft through
 tools/benchmark.py (10 repetitions plus one warm-up) under each profile:
 
   mobile  --cpus 2 --memory 4g   -> results/standard/local-2cpu-pq[-<scheme>]/
@@ -41,7 +41,7 @@ SCHEMES = (
     ("slh-dsa-f", "5", "SLH-DSA-SHAKE-256f"),
 )
 PROFILES = {"mobile": ("2", "4g"), "server": ("8", "16g")}
-BENCHES = ("pq_prove_verify", "pq_prove_verify_no_cft")
+BENCHES = ("prove_verify", "prove_verify_no_cft")
 MAX_LOAD = 10.0
 LOAD_WAIT_S = 20 * 60
 

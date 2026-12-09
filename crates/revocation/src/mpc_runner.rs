@@ -391,6 +391,31 @@ pub fn parse_rows(stdout: &str, label: &str, n: usize, width: usize) -> Result<V
         .with_context(|| format!("failed to parse all {n} {label} rows from MP-SPDZ stdout"))
 }
 
+/// Parses `CFT_BENCH_NUMS` (comma- or whitespace-separated) or `CFT_BENCH_NUM`
+/// (default `10`), rejecting values below `min_size`.
+pub fn parse_sizes(min_size: usize) -> Result<Vec<usize>> {
+    let raw = crate::env::var("CFT_BENCH_NUMS")
+        .or_else(|| crate::env::var("CFT_BENCH_NUM"))
+        .unwrap_or_else(|| "10".to_string());
+    let sizes = raw
+        .split([',', ' ', '\t', '\n'])
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            v.parse::<usize>()
+                .ok()
+                .filter(|n| *n >= min_size)
+                .with_context(|| format!("CFT size {v:?} is not an integer >= {min_size}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    anyhow::ensure!(!sizes.is_empty(), "CFT_BENCH_NUMS / CFT_BENCH_NUM is empty");
+    Ok(sizes)
+}
+
+/// Formats an optional metric for CSV output (empty string when absent).
+pub fn opt_str<T: ToString>(v: Option<T>) -> String {
+    v.map_or_else(String::new, |x| x.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

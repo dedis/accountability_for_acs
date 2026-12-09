@@ -2,6 +2,7 @@
 //! `snarkjs` CLI and `rapidsnark`. Every path handed to a tool is absolute, so
 //! nothing depends on the working directory.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -62,7 +63,10 @@ impl Toolchain {
     }
 
     fn progress(&self, message: &str) {
-        if std::env::var("BENCH_SILENT_SETUP").as_deref() != Ok("1") {
+        static SILENT: OnceLock<bool> = OnceLock::new();
+        let silent = *SILENT
+            .get_or_init(|| std::env::var("BENCH_SILENT_SETUP").as_deref() == Ok("1"));
+        if !silent {
             println!("{message}");
         }
     }
@@ -77,11 +81,17 @@ impl Toolchain {
     }
 
     /// Runs a command and captures its output.
-    pub fn exec(&self, program: &str, args: &[&str]) -> Result<Output> {
+    pub fn exec<P, I, S>(&self, program: P, args: I) -> Result<Output>
+    where
+        P: AsRef<OsStr>,
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let program = program.as_ref();
         let output = Command::new(program)
             .args(args)
             .output()
-            .with_context(|| format!("spawn {program}"))?;
+            .with_context(|| format!("spawn {}", Path::new(program).display()))?;
         Ok(Output {
             ok: output.status.success(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -91,16 +101,16 @@ impl Toolchain {
 
     /// `circom <source> <flags> -o <out> -l <include>...`.
     fn circom(&self, spec: &Groth16Spec, flags: &[&str]) -> Result<Output> {
-        let mut args = vec![spec.circom_file.display().to_string()];
-        args.extend(flags.iter().map(|f| f.to_string()));
-        args.extend(["-o".to_string(), spec.out_dir.display().to_string()]);
+        let mut args: Vec<&OsStr> = Vec::with_capacity(3 + flags.len() + 2 * self.include_dirs.len());
+        args.push(spec.circom_file.as_os_str());
+        args.extend(flags.iter().map(|f| OsStr::new(*f)));
+        args.push(OsStr::new("-o"));
+        args.push(spec.out_dir.as_os_str());
         for dir in &self.include_dirs {
-            args.extend(["-l".to_string(), dir.display().to_string()]);
+            args.push(OsStr::new("-l"));
+            args.push(dir.as_os_str());
         }
-        self.exec(
-            &self.circom,
-            &args.iter().map(String::as_str).collect::<Vec<_>>(),
-        )
+        self.exec(&self.circom, args)
     }
 }
 
@@ -156,6 +166,7 @@ fn assert_non_empty(path: &Path, label: &str) -> Result<()> {
 /// One circuit and the files its setup produces, all under
 /// `.work/zk-friendly/generated/<circuit>/`.
 pub struct Groth16Spec {
+    name: String,
     pub circom_file: PathBuf,
     pub out_dir: PathBuf,
     pub r1cs_file: PathBuf,
@@ -177,6 +188,7 @@ impl Groth16Spec {
             zkey_file: out_dir.join(format!("{name}.zkey")),
             vkey_file: out_dir.join("vkey.json"),
             ptau_file: paths::ptau(),
+            name,
             circom_file,
             out_dir,
         }
@@ -187,10 +199,7 @@ impl Groth16Spec {
     }
 
     fn circuit_name(&self) -> &str {
-        self.circom_file
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
+        &self.name
     }
 }
 
@@ -246,7 +255,7 @@ impl Toolchain {
             let _ = patch_fr_backend_for_darwin(&cpp_dir);
         }
 
-        let made = self.exec("make", &["-C", &cpp_dir.display().to_string()])?;
+        let made = self.exec("make", [OsStr::new("-C"), cpp_dir.as_os_str()])?;
         if !made.ok {
             bail!(
                 "{}\n\nIf this is a missing dependency on macOS, try:\n  brew install gmp nlohmann-json",
@@ -393,12 +402,12 @@ impl Toolchain {
 
         let setup = self.exec(
             &self.snarkjs,
-            &[
-                "groth16",
-                "setup",
-                &spec.r1cs_file.display().to_string(),
-                &spec.ptau_file.display().to_string(),
-                &spec.zkey_file.display().to_string(),
+            [
+                OsStr::new("groth16"),
+                OsStr::new("setup"),
+                spec.r1cs_file.as_os_str(),
+                spec.ptau_file.as_os_str(),
+                spec.zkey_file.as_os_str(),
             ],
         )?;
         if !setup.ok {
@@ -413,12 +422,12 @@ impl Toolchain {
     fn export_verification_key(&self, spec: &Groth16Spec) -> Result<()> {
         let exported = self.exec(
             &self.snarkjs,
-            &[
-                "zkey",
-                "export",
-                "verificationkey",
-                &spec.zkey_file.display().to_string(),
-                &spec.vkey_file.display().to_string(),
+            [
+                OsStr::new("zkey"),
+                OsStr::new("export"),
+                OsStr::new("verificationkey"),
+                spec.zkey_file.as_os_str(),
+                spec.vkey_file.as_os_str(),
             ],
         )?;
         if !exported.ok {
@@ -451,9 +460,6 @@ impl Toolchain {
         self.ensure_rapidsnark()?;
         self.ensure_keys(spec)?;
         let witness_bin = self.ensure_witness_generator(spec)?;
-
-        assert_non_empty(&spec.zkey_file, "proving key (zkey)")?;
-        assert_non_empty(&spec.vkey_file, "verification key")?;
         assert_non_empty(&witness_bin, "C++ witness binary")?;
 
         Ok(Artifacts {
@@ -465,10 +471,7 @@ impl Toolchain {
 
     /// Runs the witness calculator.
     pub fn run_witness(&self, witness_bin: &Path, input: &Path, witness: &Path) -> Result<Output> {
-        self.exec(
-            &witness_bin.display().to_string(),
-            &[&input.display().to_string(), &witness.display().to_string()],
-        )
+        self.exec(witness_bin, [input.as_os_str(), witness.as_os_str()])
     }
 
     /// Runs rapidsnark over a witness.
@@ -481,14 +484,23 @@ impl Toolchain {
     ) -> Result<Output> {
         self.exec(
             &self.rapidsnark,
-            &[
-                &zkey.display().to_string(),
-                &witness.display().to_string(),
-                &proof.display().to_string(),
-                &public.display().to_string(),
+            [
+                zkey.as_os_str(),
+                witness.as_os_str(),
+                proof.as_os_str(),
+                public.as_os_str(),
             ],
         )
     }
+}
+
+/// Writes `content` to `path` only when it differs from the existing file,
+/// preserving mtimes so cached R1CS artifacts stay newer than their source.
+pub fn write_if_changed(path: &Path, content: &str) -> Result<()> {
+    if fs::read_to_string(path).ok().as_deref() != Some(content) {
+        fs::write(path, content).with_context(|| format!("write {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Minimal `PATH` lookup, so a missing tool is reported before a long setup.

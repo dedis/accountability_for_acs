@@ -31,19 +31,10 @@ required-features = ["pq"]
 name = "standard_sign"
 required-features = ["pq"]
 
-[[bin]]
-name = "standard_pq_prove_verify"
-required-features = ["pq"]
-
-[[bin]]
-name = "standard_pq_prove_verify_no_cft"
-required-features = ["pq"]
-
 [dependencies]
 anyhow.workspace = true
 bench-core.workspace = true
 clap.workspace = true
-regex.workspace = true
 pqc = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

@@ -177,11 +177,7 @@ pub fn write_circuit(
     let path = dir.join(format!("{}.circom", circuit_name(revoc_log2)));
     let content = source(merkle_depth, bits_per_leaf, revoc_slot);
 
-    // Leave the file alone when it already matches, so a cached R1CS stays
-    // newer than its source.
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(content.as_str()) {
-        std::fs::write(&path, &content).with_context(|| format!("write {}", path.display()))?;
-    }
+    crate::zk_common::write_if_changed(&path, &content)?;
 
     Ok(Generated { merkle_depth, path })
 }

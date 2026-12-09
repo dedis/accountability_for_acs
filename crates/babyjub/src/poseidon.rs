@@ -11,9 +11,9 @@ use light_poseidon::{Poseidon as Inner, PoseidonHasher};
 use crate::curve::Fq;
 
 /// Largest arity `light-poseidon` has circom parameters for (width 13).
-pub const MAX_ARITY: usize = light_poseidon::MAX_X5_LEN - 1;
+const MAX_ARITY: usize = light_poseidon::MAX_X5_LEN - 1;
 
-/// Lazily-built, reusable Poseidon instances, one per arity.
+/// Lazily-built, reusable Poseidon instances, one per arity (`1..=MAX_ARITY`).
 ///
 /// Hashing needs a scratch state, so the instances live behind a [`RefCell`]:
 /// callers see a pure `hash(&self, ..)` and the type stays single-threaded,
@@ -25,22 +25,21 @@ pub struct Poseidon {
 impl Poseidon {
     pub fn new() -> Self {
         Self {
-            by_arity: (0..=MAX_ARITY).map(|_| RefCell::new(None)).collect(),
+            by_arity: (0..MAX_ARITY).map(|_| RefCell::new(None)).collect(),
         }
     }
 
     /// `poseidon(inputs)`, identical to `circomlibjs`'s `poseidon(...)`.
     ///
     /// # Panics
-    /// If `inputs` is empty or longer than [`MAX_ARITY`] — a wrong arity is a
-    /// programming error, not an input the benchmarks can encounter.
+    /// If `inputs` is empty or longer than `MAX_ARITY`.
     pub fn hash(&self, inputs: &[Fq]) -> Fq {
         let arity = inputs.len();
         assert!(
             (1..=MAX_ARITY).contains(&arity),
             "poseidon arity {arity} outside 1..={MAX_ARITY}"
         );
-        let mut slot = self.by_arity[arity].borrow_mut();
+        let mut slot = self.by_arity[arity - 1].borrow_mut();
         let hasher = slot.get_or_insert_with(|| {
             Inner::<Fq>::new_circom(arity).expect("circom poseidon parameters")
         });

@@ -19,12 +19,12 @@ use rand::SeedableRng;
 use babyjub::poseidon::Poseidon;
 use bench_core::cli::Out;
 use bench_core::report;
-use bench_core::stats::{self, SummaryMs, P95};
-use bench_core::time::{self, elapsed_ms};
+use bench_core::stats::SummaryMs;
+use bench_core::time::elapsed_ms;
 use zk_friendly::credential::{write_json, Credential};
 use zk_friendly::groth16::{ProofBundle, VerifyingKey};
 use zk_friendly::paths;
-use zk_friendly::summary::{AvgMs, Meta, Results, StatsMs, TimingSummary};
+use zk_friendly::summary::TimingSummary;
 use zk_friendly::zk_common::{self, Groth16Spec, IterArgs, Toolchain};
 
 const VARIANT: &str = "prove_verify";
@@ -158,33 +158,7 @@ fn main() -> Result<()> {
     }
 
     let successful = witness_ms.len();
-    let prover_total = stats::add_series(&witness_ms, &prove_ms);
-    let full_cycle = stats::add_series(&prover_total, &verify_ms);
-
-    let summary = TimingSummary {
-        meta: Meta {
-            kind: "zk-friendly",
-            variant: VARIANT,
-            n: args.iters.n,
-            credential_mode: "init_once_per_show_refresh",
-            timestamp_iso: time::iso8601_now(),
-        },
-        results: Results {
-            successful_iters: successful,
-        },
-        avg_ms: AvgMs {
-            witness: stats::mean(&witness_ms),
-            prove: stats::mean(&prove_ms),
-            verify: stats::mean(&verify_ms),
-        },
-        stats_ms: StatsMs {
-            witness: stats::summary_ms(&witness_ms, P95::FloorN),
-            prove: stats::summary_ms(&prove_ms, P95::FloorN),
-            verify: stats::summary_ms(&verify_ms, P95::FloorN),
-            prover_total: stats::summary_ms(&prover_total, P95::FloorN),
-            full_cycle: stats::summary_ms(&full_cycle, P95::FloorN),
-        },
-    };
+    let summary = TimingSummary::from_series(VARIANT, args.iters.n, &witness_ms, &prove_ms, &verify_ms);
     let written = report::write(&args.out.dir(paths::STACK, VARIANT), &summary)?;
 
     print_report(&args, &written, &summary, successful, failures);
@@ -217,15 +191,15 @@ fn print_report(
     );
 
     match summary.stats_ms.full_cycle {
-        Some(cycle) if successful > 0 => {
+        Some(cycle) => {
             println!(
                 "  full cycle avg: {:.1} ms ({successful}/{} ok)",
                 cycle.avg_ms, args.iters.n
             );
             print_verify_note(summary.stats_ms.verify);
         }
-        _ if failures > 0 => println!("  {failures} iteration(s) failed"),
-        _ => {}
+        None if failures > 0 => println!("  {failures} iteration(s) failed"),
+        None => {}
     }
 }
 

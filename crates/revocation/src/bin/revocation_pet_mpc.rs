@@ -24,7 +24,7 @@ use babyjub::poseidon::Poseidon;
 use bench_core::time;
 use revocation::csv;
 use revocation::env;
-use revocation::mpc_runner;
+use revocation::mpc_runner::{self, opt_str};
 use revocation::paths;
 use revocation::stats::n_pairs;
 
@@ -92,10 +92,9 @@ struct Batch {
     n_recurring: usize,
 }
 
-/// `C4 = H(ID.x, ID.y, t, D2.x, D2.y)`, with `H` Poseidon, or SHAKE256 with
-/// the `pq` feature.
+/// `C4 = Poseidon(ID.x, ID.y, t, D2.x, D2.y)`.
 fn c4_hash(poseidon: &Poseidon, id: PointAffine, t: Fr, d2: PointAffine) -> Fq {
-    revocation::hash::to_fq(poseidon, &[id.x, id.y, fr_to_fq(t), d2.x, d2.y])
+    poseidon.hash(&[id.x, id.y, fr_to_fq(t), d2.x, d2.y])
 }
 
 /// 20% of slots share one identity, 5% another, the rest are unique.
@@ -335,15 +334,15 @@ fn run_once(scenario: &Scenario<'_>, rng: &mut StdRng) -> Result<()> {
             n_pairs(num_cfts as u64).to_string(),
             pet_phase_ms.to_string(),
             mpc_wall_ms.to_string(),
-            opt_f64(stats.total_ms),
-            opt_f64(stats.online_ms),
-            opt_f64(stats.offline_ms),
-            opt_u64(stats.online_bytes),
-            opt_u64(stats.online_rounds),
-            opt_u64(stats.offline_bytes),
-            opt_u64(stats.offline_rounds),
-            opt_u64(stats.data_sent_bytes),
-            opt_u64(stats.global_data_sent_bytes),
+            opt_str(stats.total_ms),
+            opt_str(stats.online_ms),
+            opt_str(stats.offline_ms),
+            opt_str(stats.online_bytes),
+            opt_str(stats.online_rounds),
+            opt_str(stats.offline_bytes),
+            opt_str(stats.offline_rounds),
+            opt_str(stats.data_sent_bytes),
+            opt_str(stats.global_data_sent_bytes),
             integrity_ms.to_string(),
             flagged.to_string(),
             checked.to_string(),
@@ -356,40 +355,8 @@ fn run_once(scenario: &Scenario<'_>, rng: &mut StdRng) -> Result<()> {
     Ok(())
 }
 
-fn opt_f64(v: Option<f64>) -> String {
-    v.map_or_else(String::new, |x| x.to_string())
-}
-
-fn opt_u64(v: Option<u64>) -> String {
-    v.map_or_else(String::new, |x| x.to_string())
-}
-
-/// `CFT_BENCH_NUMS` (comma- or space-separated) wins over `CFT_BENCH_NUM`.
-fn parse_sizes() -> Result<Vec<usize>> {
-    let raw = env::var("CFT_BENCH_NUMS")
-        .or_else(|| env::var("CFT_BENCH_NUM"))
-        .unwrap_or_else(|| "10".to_string());
-    let sizes: Vec<usize> = raw
-        .split([',', ' ', '\t', '\n'])
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse().ok())
-        .filter(|n| *n > 0)
-        .collect();
-    anyhow::ensure!(
-        !sizes.is_empty(),
-        "CFT_BENCH_NUMS / CFT_BENCH_NUM produced an empty list"
-    );
-    Ok(sizes)
-}
-
 fn main() -> Result<()> {
-    anyhow::ensure!(
-        !cfg!(feature = "pq"),
-        "the plaintext-equivalence test needs the ElGamal CFT, which the post-quantum \
-         build replaces with Module-LWE; build without the pq \
-         feature (cargo build-classical)"
-    );
-    let sizes = parse_sizes()?;
+    let sizes = mpc_runner::parse_sizes(1)?;
     let iterations = env::usize_or("CFT_BENCH_ITERS", 1)?;
     let tau = env::usize_or("CFT_MIN_PID_COUNT", 2)?;
 

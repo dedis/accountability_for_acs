@@ -14,16 +14,18 @@ impl<T: Copy> MerkleTree<T> {
     /// The tree of `leaves`, a parent being `node(left, right)`.
     pub fn from_leaves(leaves: &[T], node: impl Fn(&T, &T) -> T) -> Result<Self> {
         if leaves.is_empty() {
-            bail!("MerkleTree::build: leaves must not be empty");
+            bail!("MerkleTree::from_leaves: leaves must not be empty");
         }
         if !leaves.len().is_power_of_two() {
             bail!(
-                "MerkleTree::build: leaf count must be a power of two, got {}",
+                "MerkleTree::from_leaves: leaf count must be a power of two, got {}",
                 leaves.len()
             );
         }
 
-        let mut levels = vec![leaves.to_vec()];
+        let depth = leaves.len().trailing_zeros() as usize;
+        let mut levels = Vec::with_capacity(depth + 1);
+        levels.push(leaves.to_vec());
         while levels.last().expect("non-empty").len() > 1 {
             let current = levels.last().expect("non-empty");
             let next = current

@@ -7,8 +7,6 @@ use babyjub::poseidon::Poseidon;
 
 /// A Poseidon Merkle tree.
 pub type MerkleTree = crate::merkle::MerkleTree<Fq>;
-/// An inclusion path in a [`MerkleTree`].
-pub type MerkleProof = crate::merkle::MerkleProof<Fq>;
 
 /// `leaf = poseidon(poseidon(claimName), claimValue)`.
 pub fn build_leaf(poseidon: &Poseidon, claim_name: Fq, claim_value: Fq) -> Fq {

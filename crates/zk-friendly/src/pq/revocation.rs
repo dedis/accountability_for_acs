@@ -26,14 +26,10 @@ mod tests {
         let (leaf, bit) = tree.position(600);
         assert_eq!((leaf, bit), (2, 94));
 
-        let mut acc = [0u8; DIGEST_BYTES];
-        for (level, sibling) in tree.path().iter().enumerate() {
-            acc = if (leaf >> level) & 1 == 1 {
-                node(sibling, &acc)
-            } else {
-                node(&acc, sibling)
-            };
-        }
-        assert_eq!(acc, tree.root());
+        let proof = crate::merkle::MerkleProof {
+            path_elements: tree.path().to_vec(),
+            path_indices: (0..tree.depth).map(|level| ((leaf >> level) & 1) as u8).collect(),
+        };
+        assert_eq!(proof.root([0u8; DIGEST_BYTES], node), tree.root());
     }
 }

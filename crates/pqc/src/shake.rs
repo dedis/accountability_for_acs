@@ -9,15 +9,37 @@ pub const DIGEST_BYTES: usize = if cfg!(feature = "level-5") { 64 } else { 48 };
 /// A SHAKE256 digest of [`DIGEST_BYTES`] bytes.
 pub type Digest = [u8; DIGEST_BYTES];
 
+/// Streaming SHAKE256 hasher for zero-allocation multi-part hashing.
+#[derive(Default)]
+pub struct Hasher(sha3::Shake256);
+
+impl Hasher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    pub fn finalize<const N: usize>(self) -> [u8; N] {
+        let mut out = [0u8; N];
+        self.0.finalize_xof().read(&mut out);
+        out
+    }
+
+    pub fn finalize_digest(self) -> Digest {
+        self.finalize()
+    }
+}
+
 /// The first `N` bytes of SHAKE256 of the concatenation of `parts`.
 pub fn shake256<const N: usize>(parts: &[&[u8]]) -> [u8; N] {
-    let mut shake = sha3::Shake256::default();
+    let mut hasher = Hasher::new();
     for part in parts {
-        shake.update(part);
+        hasher.update(part);
     }
-    let mut out = [0u8; N];
-    shake.finalize_xof().read(&mut out);
-    out
+    hasher.finalize()
 }
 
 /// SHAKE256 of the concatenation of `parts`, [`DIGEST_BYTES`] bytes.

@@ -1,12 +1,8 @@
 //! Flags shared by the Longfellow benchmark drivers.
-//!
-//! The JavaScript drivers each carried their own copy of this parser and of the
-//! usage text; `clap` generates both from one declaration.
 
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use anyhow::Result;
 use bench_core::cli::Out;
 use clap::{Args, ValueEnum};
 
@@ -26,6 +22,14 @@ impl Metric {
 
     pub const fn wants_real(self) -> bool {
         matches!(self, Self::RealTime | Self::Both)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RealTime => "real_time",
+            Self::CpuTime => "cpu_time",
+            Self::Both => "both",
+        }
     }
 }
 

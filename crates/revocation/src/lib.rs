@@ -18,8 +18,6 @@ pub mod cft;
 pub mod csv;
 pub mod env;
 pub mod experiment;
-#[cfg(feature = "classical")]
-pub mod hash;
 #[cfg(feature = "pq")]
 pub mod lwe_cft;
 pub mod mpc_runner;

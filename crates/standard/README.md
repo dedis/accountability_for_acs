@@ -94,7 +94,7 @@ does nothing; quiet output is the default.
 | Path | Role |
 |------|------|
 | `src/` | Google Benchmark runner and report parsing, the shared presentation driver |
-| `src/bin/` | The benchmarks (`standard_signature`, `standard_sign` and `standard_pq_*` need the `pq` feature) |
+| `src/bin/` | The benchmarks (`standard_signature` and `standard_sign` need the `pq` feature) |
 | `measure/` | Proof-size programs (C++) and their build scripts, run by `standard_communication_size` |
 
 The merkle-vs-flat sweep needs more than 7 GB of memory at \(n = 64\).

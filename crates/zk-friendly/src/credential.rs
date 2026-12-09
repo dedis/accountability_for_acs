@@ -6,11 +6,10 @@ use rand::Rng;
 use serde::Serialize;
 
 use crate::hash::utf8_to_field;
+use crate::{days_ms, eighteen_years_ms, BASE_NOW_MS, NUM_ATTRS};
 use babyjub::curve::{base8, fr_to_fq, rand_scalar, Fq, Point, PointAffine};
 use babyjub::eddsa::{SecretKey, Signature};
 use babyjub::poseidon::Poseidon;
-
-pub use crate::{days_ms, eighteen_years_ms, BASE_NOW_MS, NUM_ATTRS};
 
 /// `claimName = poseidon(H(label) mod p)`, `H` from [`crate::hash::utf8_to_field`].
 pub fn claim_name(poseidon: &Poseidon, label: &str) -> Fq {
@@ -62,6 +61,7 @@ pub struct Credential {
     issuer_pub: PointAffine,
     user_sk: SecretKey,
     elgamal_pub: Point,
+    elgamal_pub_affine: PointAffine,
     pub base_now_ms: u64,
     pub max_birth_date_ms: u64,
     pub birth_date_ms: u64,
@@ -75,16 +75,13 @@ pub struct Credential {
 
 /// Accumulates the flat attribute commitment
 /// `acc_{i+1} = poseidon(acc_i, name_i, value_i)`.
-pub fn flat_commitment(
-    poseidon: &Poseidon,
-    names: &[Fq; NUM_ATTRS],
-    values: &[Fq; NUM_ATTRS],
-) -> Fq {
-    let mut acc = Fq::from(0u64);
-    for i in 0..NUM_ATTRS {
-        acc = poseidon.hash(&[acc, names[i], values[i]]);
-    }
-    acc
+pub fn flat_commitment(poseidon: &Poseidon, names: &[Fq], values: &[Fq]) -> Fq {
+    names
+        .iter()
+        .zip(values)
+        .fold(Fq::from(0u64), |acc, (&name, &value)| {
+            poseidon.hash(&[acc, name, value])
+        })
 }
 
 impl Credential {
@@ -99,7 +96,8 @@ impl Credential {
         let issuer = SecretKey::rand(rng);
         let user_sk = SecretKey::rand(rng);
         let elgamal_sk = rand_scalar(rng);
-        let id = user_sk.public_key().into_affine();
+        let elgamal_pub = base8() * elgamal_sk;
+        let id = user_sk.public_key_affine();
 
         let claim_names = LABELS.map(|label| claim_name(poseidon, label));
         let mut claim_values = [Fq::from(0u64); NUM_ATTRS];
@@ -122,10 +120,11 @@ impl Credential {
         let signature = issuer.sign_poseidon(poseidon, commitment, rng);
 
         Self {
-            issuer_pub: issuer.public_key().into_affine(),
+            issuer_pub: issuer.public_key_affine(),
             issuer,
             user_sk,
-            elgamal_pub: base8() * elgamal_sk,
+            elgamal_pub_affine: elgamal_pub.into_affine(),
+            elgamal_pub,
             base_now_ms: BASE_NOW_MS,
             max_birth_date_ms,
             birth_date_ms,
@@ -181,7 +180,7 @@ impl Credential {
         let c4 = self.user_sk.sign_poseidon(poseidon, tag, rng);
 
         ShowInput {
-            elgamal_pub_key: point_strings(self.elgamal_pub.into_affine()),
+            elgamal_pub_key: point_strings(self.elgamal_pub_affine),
             issuer_pub_key: point_strings(self.issuer_pub),
             t: t.to_string(),
             now: (self.base_now_ms + show_index).to_string(),
@@ -266,12 +265,12 @@ pub struct ShowInput {
     pub random_val2: String,
 }
 
-/// Writes an input object as pretty JSON, as the JS `writeJson` did.
+/// Writes a witness input as compact JSON for the C++ witness calculator.
 pub fn write_json<T: Serialize>(path: &std::path::Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, serde_json::to_vec_pretty(value)?)?;
+    std::fs::write(path, serde_json::to_vec(value)?)?;
     Ok(())
 }
 

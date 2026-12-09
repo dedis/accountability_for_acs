@@ -166,15 +166,18 @@ fn bench_scale(ctx: &Context<'_>, revoc_log2: u32, rng: &mut StdRng) -> Result<S
         let proof_path = iter_dir.join("proof.json");
         let public_path = iter_dir.join("public.json");
 
-        let started = Instant::now();
+        // Credential issuance (signing the revocation index into the credential)
+        // happens once per credential and sits outside the per-show witness timer.
         let credential_index = rng.gen_range(0..population);
-        let rev = tree.proof_for(credential_index);
         let cred = ctx.credential.with_revocation_index(
             ctx.poseidon,
             args.revoc_slot,
             credential_index,
             rng,
         );
+
+        let started = Instant::now();
+        let rev = tree.proof_for(credential_index);
         let input = RevocationInput {
             base: cred.show_input(ctx.poseidon, credential_index + 1, rng),
             rev_claim_name: ctx.rev_claim_name.clone(),

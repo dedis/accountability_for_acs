@@ -14,9 +14,12 @@ use rand::Rng;
 use crate::curve::{base8, fq_to_fr, rand_scalar, Fq, Fr, Point, PointAffine};
 use crate::poseidon::Poseidon;
 
-/// A Baby Jubjub EdDSA signing key.
+/// A Baby Jubjub EdDSA signing key with its cached affine public key.
 #[derive(Clone, Copy, Debug)]
-pub struct SecretKey(Fr);
+pub struct SecretKey {
+    sk: Fr,
+    pk: PointAffine,
+}
 
 /// `(R8, S)` as `circomlibjs` reports it.
 #[derive(Clone, Copy, Debug)]
@@ -27,21 +30,17 @@ pub struct Signature {
 
 impl SecretKey {
     pub fn rand<R: Rng + ?Sized>(rng: &mut R) -> Self {
-        Self(rand_scalar(rng))
-    }
-
-    /// Wraps an already-sampled scalar, for callers that need the key material
-    /// itself (the CFT batch builder reuses one identity across slots).
-    pub const fn from_scalar(sk: Fr) -> Self {
-        Self(sk)
-    }
-
-    pub const fn scalar(&self) -> Fr {
-        self.0
+        let sk = rand_scalar(rng);
+        let pk = (base8() * sk).into_affine();
+        Self { sk, pk }
     }
 
     pub fn public_key(&self) -> Point {
-        base8() * self.0
+        Point::from(self.pk)
+    }
+
+    pub const fn public_key_affine(&self) -> PointAffine {
+        self.pk
     }
 
     /// Signs a field element under the circomlib cofactor convention.
@@ -53,11 +52,10 @@ impl SecretKey {
     ) -> Signature {
         let r = rand_scalar(rng);
         let r8 = (base8() * r).into_affine();
-        let a = self.public_key().into_affine();
-        let hm = challenge(poseidon, r8, a, msg);
+        let hm = challenge(poseidon, r8, self.pk, msg);
         Signature {
             r8,
-            s: r + hm * Fr::from(8u64) * self.0,
+            s: r + hm * Fr::from(8u64) * self.sk,
         }
     }
 }

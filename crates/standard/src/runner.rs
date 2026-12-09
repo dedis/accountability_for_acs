@@ -14,8 +14,11 @@ const CIRCUIT_CACHE: &str = "PQ_CIRCUIT_CACHE";
 
 /// One benchmark binary plus the flags shared by its warm-up and measured runs.
 pub struct Gbench {
-    pub bin: PathBuf,
-    base_args: Vec<String>,
+    bin: PathBuf,
+    filter: String,
+    repetitions: usize,
+    min_time: String,
+    iterations: Option<usize>,
 }
 
 impl Gbench {
@@ -29,33 +32,28 @@ impl Gbench {
         min_time: &str,
         iterations: Option<usize>,
     ) -> Result<Self> {
-        let mut base_args = vec![
-            format!("--benchmark_filter={filter}"),
-            format!("--benchmark_repetitions={repetitions}"),
-            "--benchmark_report_aggregates_only=false".to_string(),
-            "--benchmark_display_aggregates_only=false".to_string(),
-            format!(
-                "--benchmark_min_time={}",
-                gbench::format_min_time_for_gbench(min_time, &bin)?
-            ),
-        ];
-        if let Some(iterations) = iterations {
-            base_args.push(format!("--benchmark_iterations={iterations}"));
-        }
-        Ok(Self { bin, base_args })
+        let min_time = gbench::format_min_time_for_gbench(min_time, &bin)?;
+        Ok(Self {
+            bin,
+            filter: filter.to_string(),
+            repetitions,
+            min_time,
+            iterations,
+        })
     }
 
     fn args_with(&self, out: &Path, repetitions: Option<usize>) -> Vec<String> {
-        let mut args: Vec<String> = self
-            .base_args
-            .iter()
-            .map(|arg| match repetitions {
-                Some(n) if arg.starts_with("--benchmark_repetitions=") => {
-                    format!("--benchmark_repetitions={n}")
-                }
-                _ => arg.clone(),
-            })
-            .collect();
+        let reps = repetitions.unwrap_or(self.repetitions);
+        let mut args = vec![
+            format!("--benchmark_filter={}", self.filter),
+            format!("--benchmark_repetitions={reps}"),
+            "--benchmark_report_aggregates_only=false".to_string(),
+            "--benchmark_display_aggregates_only=false".to_string(),
+            format!("--benchmark_min_time={}", self.min_time),
+        ];
+        if let Some(iterations) = self.iterations {
+            args.push(format!("--benchmark_iterations={iterations}"));
+        }
         args.push("--benchmark_format=console".to_string());
         args.push(format!("--benchmark_out={}", out.display()));
         args.push("--benchmark_out_format=json".to_string());
@@ -158,16 +156,19 @@ pub fn resolve_bin(
 mod tests {
     use super::*;
 
+    fn sample_bench() -> Gbench {
+        Gbench {
+            bin: PathBuf::from("/bin/true"),
+            filter: "BM_X".into(),
+            repetitions: 10,
+            min_time: "0.05s".into(),
+            iterations: None,
+        }
+    }
+
     #[test]
     fn warmup_forces_a_single_repetition() {
-        let bench = Gbench {
-            bin: PathBuf::from("/bin/true"),
-            base_args: vec![
-                "--benchmark_filter=BM_X".into(),
-                "--benchmark_repetitions=10".into(),
-            ],
-        };
-        let args = bench.args_with(Path::new("/tmp/out.json"), Some(1));
+        let args = sample_bench().args_with(Path::new("/tmp/out.json"), Some(1));
         assert!(args.contains(&"--benchmark_repetitions=1".to_string()));
         assert!(args.contains(&"--benchmark_filter=BM_X".to_string()));
         assert!(args.contains(&"--benchmark_out=/tmp/out.json".to_string()));
@@ -175,11 +176,7 @@ mod tests {
 
     #[test]
     fn measured_keeps_the_configured_repetitions() {
-        let bench = Gbench {
-            bin: PathBuf::from("/bin/true"),
-            base_args: vec!["--benchmark_repetitions=10".into()],
-        };
-        let args = bench.args_with(Path::new("/tmp/out.json"), None);
+        let args = sample_bench().args_with(Path::new("/tmp/out.json"), None);
         assert!(args.contains(&"--benchmark_repetitions=10".to_string()));
     }
 }

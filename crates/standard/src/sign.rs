@@ -4,6 +4,7 @@
 use std::time::Instant;
 
 use anyhow::Result;
+use bench_core::time::elapsed_ms;
 use pqc::sig::{MlDsa65, MlDsa87, PqSig, SlhDsa192f, SlhDsa192s, SlhDsa256f, SlhDsa256s};
 use serde_json::{Map, Value};
 
@@ -19,7 +20,7 @@ pub fn sign_ms<P: PqSig>(reps: usize) -> Result<Vec<f64>> {
         .map(|_| {
             let t0 = Instant::now();
             P::sign(&sk, msg)?;
-            Ok(t0.elapsed().as_secs_f64() * 1e3)
+            Ok(elapsed_ms(t0))
         })
         .collect()
 }

@@ -35,10 +35,11 @@
 //! authorities' work; `revocation_lwe_mpc` times the MPC.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, ensure, Result};
-use pqc::lwe::{self, Ciphertext, DecryptionShare, PublicKey, Share, MSG_BYTES, PARTIES};
+use anyhow::{bail, ensure, Context as _, Result};
+use pqc::lwe::{self, Ciphertext, DecryptionShare, PublicKey, Share, MSG_BYTES, N, PARTIES, SLOTS};
 use pqc::shake;
 use pqc::sig::PqSig;
 use rand::seq::SliceRandom;
@@ -91,7 +92,7 @@ impl Authorities {
             c2.commitment(&seed, 2),
         ];
         Ok(Self {
-            pk: PublicKey::new(&seed, &[c0, c1, c2], &commitments)?,
+            pk: PublicKey::from_expanded(&seed, a, &[c0, c1, c2], &commitments)?,
             shares: [s0, s1, s2],
             log: OpeningLog::default(),
         })
@@ -115,7 +116,7 @@ impl Authorities {
 
 /// `ID = SHAKE256(pk, 64 bytes)`.
 pub fn id_of<P: PqSig>(pk: &P::PublicKey) -> Id {
-    shake::shake256(&[&P::public_key_bytes(pk)])
+    shake::shake256(&[P::public_key_bytes(pk).as_ref()])
 }
 
 /// `h = SHAKE256(ID || r2)`, the public binding of a CFT to its message.
@@ -271,6 +272,45 @@ pub fn identify<'a, P: PqSig>(
     registry.get(id)
 }
 
+/// Number of little-endian 32-bit words in an opened `ID || r2` message.
+pub const MSG_WORDS: usize = MSG_BYTES / 4;
+
+/// Decodes [`MSG_WORDS`] little-endian 32-bit words revealed by MP-SPDZ into
+/// `ID || r2`.
+pub fn decode_words(words: &[u64]) -> Result<[u8; MSG_BYTES]> {
+    ensure!(
+        words.len() == MSG_WORDS,
+        "expected {MSG_WORDS} message words, got {}",
+        words.len()
+    );
+    let mut m = [0u8; MSG_BYTES];
+    for (chunk, &w) in m.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        let w = u32::try_from(w).context("revealed word above 32 bits")?;
+        chunk.copy_from_slice(&w.to_le_bytes());
+    }
+    Ok(m)
+}
+
+/// Formats one authority's decryption shares as whitespace-separated integers
+/// for MP-SPDZ stdin (`-I`). Pre-sized so no intermediate copies stay on the
+/// heap; [`crate::mpc_runner::run`] zeroizes the string after the run.
+pub fn format_shares(shares: &[DecryptionShare]) -> String {
+    let mut body = String::with_capacity(shares.len() * SLOTS * N * 8);
+    for share in shares {
+        for x in share.coefficients().iter().flatten() {
+            write!(body, "{x} ").expect("writing to a String");
+        }
+    }
+    body
+}
+
+/// Computes authority `who`'s decryption shares for every CFT in `cfts`.
+pub fn shares_of(authorities: &Authorities, cfts: &[Cft], who: usize) -> Vec<DecryptionShare> {
+    cfts.iter()
+        .map(|c| authorities.decryption_share(who, &c.ct))
+        .collect()
+}
+
 /// Direct decrypt: every CFT is opened, so `n_after_filter == n`. The NGO and
 /// the judge compute their decryption shares; the police computes its own,
 /// combines the three as the MPC does ([`lwe::combine`]), checks the binding
@@ -282,18 +322,13 @@ pub fn bench_direct_decrypt<P: PqSig>(
 ) -> Result<Timing> {
     let cfts = &batch.cfts;
     let n = cfts.len();
-    let shares_of = |who: usize| -> Vec<DecryptionShare> {
-        cfts.iter()
-            .map(|c| authorities.decryption_share(who, &c.ct))
-            .collect()
-    };
 
     let t0 = Instant::now();
-    let ngo_shares = shares_of(NGO);
+    let ngo_shares = shares_of(authorities, cfts, NGO);
     let ngo = t0.elapsed();
 
     let t0 = Instant::now();
-    let judge_shares = shares_of(JUDGE);
+    let judge_shares = shares_of(authorities, cfts, JUDGE);
     let judge = t0.elapsed();
 
     let t0 = Instant::now();
@@ -340,18 +375,13 @@ pub fn bench_link_decrypt<P: PqSig>(
     let cfts = &batch.cfts;
     let n = cfts.len();
     let min_count = batch.pid_threshold;
-    let shares_of = |who: usize| -> Vec<DecryptionShare> {
-        cfts.iter()
-            .map(|c| authorities.decryption_share(who, &c.ct))
-            .collect()
-    };
 
     let t0 = Instant::now();
-    let ngo_shares = shares_of(NGO);
+    let ngo_shares = shares_of(authorities, cfts, NGO);
     let ngo_link = t0.elapsed();
 
     let t0 = Instant::now();
-    let judge_shares = shares_of(JUDGE);
+    let judge_shares = shares_of(authorities, cfts, JUDGE);
     let judge_link = t0.elapsed();
 
     let t0 = Instant::now();
@@ -364,19 +394,22 @@ pub fn bench_link_decrypt<P: PqSig>(
         *counts.entry(id).or_insert(0) += 1;
         messages.push(m);
     }
-    let survivors: Vec<(&Cft, [u8; MSG_BYTES])> = cfts
+    let survivors: Vec<usize> = messages
         .iter()
-        .zip(messages)
+        .enumerate()
         .filter(|(_, m)| {
             let id: &Id = m[..ID_BYTES].try_into().expect("ID_BYTES");
             counts[id] >= min_count
         })
+        .map(|(idx, _)| idx)
         .collect();
     let police_link = t0.elapsed();
     let link = ngo_link + judge_link + police_link;
 
     let t0 = Instant::now();
-    for (cft, m) in &survivors {
+    for &idx in &survivors {
+        let cft = &cfts[idx];
+        let m = &messages[idx];
         ensure!(
             authorities.log.admit(cft)?,
             "a ciphertext of the batch was opened before"

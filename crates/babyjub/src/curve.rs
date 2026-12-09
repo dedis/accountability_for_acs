@@ -14,7 +14,7 @@ use ark_ec::{
     twisted_edwards::{Affine, MontCurveConfig, Projective, TECurveConfig},
     CurveConfig, PrimeGroup,
 };
-use ark_ff::{BigInteger, MontFp, PrimeField, UniformRand, Zero};
+use ark_ff::{MontFp, PrimeField, UniformRand, Zero};
 use rand::Rng;
 
 pub use ark_ed_on_bn254::{Fq, Fr};
@@ -90,11 +90,15 @@ pub fn fr_to_fq(x: Fr) -> Fq {
     Fq::from_bigint(x.into_bigint()).expect("subgroup order < base field modulus")
 }
 
-/// Reduces a base-field element into the scalar field, as the JS
-/// `mod(F.toObject(hm), BABYJUB_ORDER)` did.
+/// Reduces a base-field element into the scalar field on the stack.
 #[inline]
 pub fn fq_to_fr(x: Fq) -> Fr {
-    Fr::from_le_bytes_mod_order(&x.into_bigint().to_bytes_le())
+    let limbs = x.into_bigint().0;
+    let mut bytes = [0u8; 32];
+    for (chunk, limb) in bytes.chunks_exact_mut(8).zip(limbs) {
+        chunk.copy_from_slice(&limb.to_le_bytes());
+    }
+    Fr::from_le_bytes_mod_order(&bytes)
 }
 
 #[cfg(test)]

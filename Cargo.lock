@@ -734,7 +734,6 @@ dependencies = [
  "bench-core",
  "clap",
  "pqc",
- "regex",
  "serde",
  "serde_json",
 ]

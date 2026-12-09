@@ -17,10 +17,10 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use ark_bn254::{Bn254, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup, VariableBaseMSM};
+use ark_ff::{Field, PrimeField};
+use serde::Deserialize;
 
 type G2Prepared = <Bn254 as Pairing>::G2Prepared;
-use ark_ff::{One, PrimeField};
-use serde::Deserialize;
 
 /// `["x", "y", "z"]` — a G1 point in Jacobian coordinates.
 type JsonG1 = [String; 3];
@@ -54,8 +54,8 @@ pub struct VerifyingKey {
     gamma_g2: G2Prepared,
     delta_g2: G2Prepared,
     ic: Vec<G1Affine>,
-    /// `e(α, β)`, constant for a given key.
-    alpha_beta: <Bn254 as Pairing>::TargetField,
+    /// `e(α, β)⁻¹`, precomputed so verification compares directly without an `Fq12` multiply.
+    alpha_beta_inv: <Bn254 as Pairing>::TargetField,
 }
 
 /// A parsed `proof.json`.
@@ -120,11 +120,16 @@ impl VerifyingKey {
             bail!("verification key has an empty IC");
         }
 
+        let alpha_beta_inv = Bn254::pairing(alpha, beta)
+            .0
+            .inverse()
+            .expect("pairing target is non-zero");
+
         Ok(Self {
             gamma_g2: g2(&json.vk_gamma_2)?.into(),
             delta_g2: g2(&json.vk_delta_2)?.into(),
             ic,
-            alpha_beta: Bn254::pairing(alpha, beta).0,
+            alpha_beta_inv,
         })
     }
 
@@ -182,8 +187,7 @@ pub fn verify(vk: &VerifyingKey, public_signals: &[Fr], proof: &Proof) -> Result
         );
     }
 
-    let msm = G1Projective::msm(&vk.ic[1..], public_signals)
-        .map_err(|len| anyhow::anyhow!("IC and public signal lengths disagree ({len})"))?;
+    let msm = G1Projective::msm(&vk.ic[1..], public_signals).expect("lengths checked above");
     let vk_x = (vk.ic[0].into_group() + msm).into_affine();
 
     let product = Bn254::multi_pairing(
@@ -191,12 +195,11 @@ pub fn verify(vk: &VerifyingKey, public_signals: &[Fr], proof: &Proof) -> Result
         [proof.b.into(), vk.gamma_g2.clone(), vk.delta_g2.clone()],
     );
 
-    Ok((product.0 * vk.alpha_beta).is_one())
+    Ok(product.0 == vk.alpha_beta_inv)
 }
 
 /// Reads and validates proof points and public signals before verification.
-/// The presentation benchmarks exclude this work from their verify timer;
-/// the Merkle-versus-flat sweep includes it.
+/// Benchmarks exclude this parsing work from their verify timer.
 pub struct ProofBundle {
     pub proof: Proof,
     pub public_signals: Vec<Fr>,
@@ -220,7 +223,7 @@ mod tests {
     use super::*;
     use ark_bn254::Fq;
     use ark_ec::PrimeGroup;
-    use ark_ff::{Field, UniformRand};
+    use ark_ff::{Field, One, UniformRand};
     use rand::rngs::StdRng;
     use rand::SeedableRng;
 

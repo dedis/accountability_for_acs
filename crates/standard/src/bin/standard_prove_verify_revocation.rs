@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use bench_core::cli::Out;
 use bench_core::report;
-use bench_core::stats::{self, Summary};
+use bench_core::stats::{self, packed_merkle_depth, Summary, BITS_PER_LEAF};
 use bench_core::time;
 use standard::cli::Common;
 use standard::gbench;
@@ -25,7 +25,6 @@ const TEST_NAME: &str = standard::ec_bench!("prove_verify_revocation");
 const FILTER_PREFIX: &str = standard::pq_credential::REVOC_FILTER_PREFIX;
 #[cfg(not(feature = "pq"))]
 const FILTER_PREFIX: &str = "BM_ProveVerifyRevocationCombined_Packed_P256";
-const BITS_PER_LEAF: u32 = 253;
 
 #[derive(Parser)]
 #[command(about = "Longfellow prove/verify benchmark for CFT + packed status-list revocation")]
@@ -84,14 +83,6 @@ struct RevocationSummary {
     meta: Meta,
     #[serde(rename = "byScale")]
     by_scale: Vec<ScaleResult>,
-}
-
-/// Packed status-list Merkle depth for a population of `2^revoc_log2`.
-fn packed_merkle_depth(revoc_log2: u32) -> u32 {
-    (1u64 << revoc_log2)
-        .div_ceil(u64::from(BITS_PER_LEAF))
-        .next_power_of_two()
-        .trailing_zeros()
 }
 
 /// Google Benchmark appends the scale as a trailing `/<log2>` argument.
@@ -188,7 +179,9 @@ fn main() -> Result<()> {
         by_scale.push(row);
     }
 
-    let empty = by_scale.is_empty();
+    if by_scale.is_empty() {
+        std::process::exit(exit_code.unwrap_or(1));
+    }
     let report = RevocationSummary {
         meta: Meta {
             kind: "longfellow",
@@ -202,10 +195,6 @@ fn main() -> Result<()> {
     };
     let written = report::write(&out_dir, &report)?;
     println!("\nSummary: {}", written.display());
-
-    if empty {
-        std::process::exit(exit_code.unwrap_or(1));
-    }
     Ok(())
 }
 
@@ -220,14 +209,6 @@ fn avg(value: Option<Summary>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn depth_matches_the_recorded_scales() {
-        assert_eq!(packed_merkle_depth(12), 5);
-        assert_eq!(packed_merkle_depth(16), 9);
-        assert_eq!(packed_merkle_depth(20), 13);
-        assert_eq!(packed_merkle_depth(24), 17);
-    }
 
     #[test]
     fn scale_is_read_from_the_benchmark_name() {

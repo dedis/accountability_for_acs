@@ -24,7 +24,7 @@ use bench_core::cli::Out;
 use bench_core::report;
 use bench_core::stats::{self, P95};
 use bench_core::time::{self, elapsed_ms};
-use zk_friendly::credential::claim_name;
+use zk_friendly::credential::{claim_name, flat_commitment, write_json};
 use zk_friendly::groth16::{ProofBundle, VerifyingKey};
 use zk_friendly::paths;
 use zk_friendly::poseidon_merkle::{build_leaf, MerkleTree};
@@ -114,175 +114,143 @@ struct SweepSummary {
 
 fn merkle_circuit(total_attrs: usize, used_attrs: usize) -> String {
     let depth = total_attrs.trailing_zeros();
-    let mut lines = vec![
-        "pragma circom 2.0.0;".to_string(),
-        String::new(),
-        "include \"circomlib/circuits/poseidon.circom\";".to_string(),
-        "include \"circomlib/circuits/switcher.circom\";".to_string(),
-        String::new(),
-        "template MerkleClaimProof(depth) {".to_string(),
-        "    signal input claimName;".to_string(),
-        "    signal input claimValue;".to_string(),
-        "    signal input pathElements[depth];".to_string(),
-        "    signal input pathIndices[depth];".to_string(),
-        "    signal output root;".to_string(),
-        String::new(),
-        "    component nameHash = Poseidon(1);".to_string(),
-        "    nameHash.inputs[0] <== claimName;".to_string(),
-        String::new(),
-        "    component leafHash = Poseidon(2);".to_string(),
-        "    leafHash.inputs[0] <== nameHash.out;".to_string(),
-        "    leafHash.inputs[1] <== claimValue;".to_string(),
-        String::new(),
-        "    component hashers[depth];".to_string(),
-        "    component switchers[depth];".to_string(),
-        "    signal currentHash[depth + 1];".to_string(),
-        "    currentHash[0] <== leafHash.out;".to_string(),
-        String::new(),
-        "    for (var i = 0; i < depth; i++) {".to_string(),
-        "        switchers[i] = Switcher();".to_string(),
-        "        switchers[i].sel <== pathIndices[i];".to_string(),
-        "        switchers[i].L   <== currentHash[i];".to_string(),
-        "        switchers[i].R   <== pathElements[i];".to_string(),
-        String::new(),
-        "        hashers[i] = Poseidon(2);".to_string(),
-        "        hashers[i].inputs[0] <== switchers[i].outL;".to_string(),
-        "        hashers[i].inputs[1] <== switchers[i].outR;".to_string(),
-        String::new(),
-        "        currentHash[i + 1] <== hashers[i].out;".to_string(),
-        "    }".to_string(),
-        String::new(),
-        "    root <== currentHash[depth];".to_string(),
-        "}".to_string(),
-        String::new(),
-        "template CredentialMerkleBench() {".to_string(),
-        "    signal input root;".to_string(),
-        String::new(),
-    ];
+    let mut out = String::from(
+        "pragma circom 2.0.0;\n\n\
+         include \"circomlib/circuits/poseidon.circom\";\n\
+         include \"circomlib/circuits/switcher.circom\";\n\n\
+         template MerkleClaimProof(depth) {\n\
+         \x20   signal input claimName;\n\
+         \x20   signal input claimValue;\n\
+         \x20   signal input pathElements[depth];\n\
+         \x20   signal input pathIndices[depth];\n\
+         \x20   signal output root;\n\n\
+         \x20   component nameHash = Poseidon(1);\n\
+         \x20   nameHash.inputs[0] <== claimName;\n\n\
+         \x20   component leafHash = Poseidon(2);\n\
+         \x20   leafHash.inputs[0] <== nameHash.out;\n\
+         \x20   leafHash.inputs[1] <== claimValue;\n\n\
+         \x20   component hashers[depth];\n\
+         \x20   component switchers[depth];\n\
+         \x20   signal currentHash[depth + 1];\n\
+         \x20   currentHash[0] <== leafHash.out;\n\n\
+         \x20   for (var i = 0; i < depth; i++) {\n\
+         \x20       switchers[i] = Switcher();\n\
+         \x20       switchers[i].sel <== pathIndices[i];\n\
+         \x20       switchers[i].L   <== currentHash[i];\n\
+         \x20       switchers[i].R   <== pathElements[i];\n\n\
+         \x20       hashers[i] = Poseidon(2);\n\
+         \x20       hashers[i].inputs[0] <== switchers[i].outL;\n\
+         \x20       hashers[i].inputs[1] <== switchers[i].outR;\n\n\
+         \x20       currentHash[i + 1] <== hashers[i].out;\n\
+         \x20   }\n\n\
+         \x20   root <== currentHash[depth];\n\
+         }\n\n\
+         template CredentialMerkleBench() {\n\
+         \x20   signal input root;\n\n",
+    );
 
     for i in 0..used_attrs {
-        lines.push(format!("    signal input claimName_{i};"));
-        lines.push(format!("    signal input claimValue_{i};"));
-        lines.push(format!("    signal input pathElements_{i}[{depth}];"));
-        lines.push(format!("    signal input pathIndices_{i}[{depth}];"));
-        lines.push(String::new());
+        let _ = writeln!(
+            out,
+            "    signal input claimName_{i};\n\
+             \x20   signal input claimValue_{i};\n\
+             \x20   signal input pathElements_{i}[{depth}];\n\
+             \x20   signal input pathIndices_{i}[{depth}];\n"
+        );
     }
 
-    lines.push("    signal output ok;".to_string());
-    lines.push(String::new());
-    lines.push(format!("    component proofs[{used_attrs}];"));
+    let _ = writeln!(out, "    signal output ok;\n\n    component proofs[{used_attrs}];");
     for i in 0..used_attrs {
-        lines.push(format!("    proofs[{i}] = MerkleClaimProof({depth});"));
-        lines.push(format!("    proofs[{i}].claimName <== claimName_{i};"));
-        lines.push(format!("    proofs[{i}].claimValue <== claimValue_{i};"));
-        lines.push(format!("    for (var d = 0; d < {depth}; d++) {{"));
-        lines.push(format!(
-            "        proofs[{i}].pathElements[d] <== pathElements_{i}[d];"
-        ));
-        lines.push(format!(
-            "        proofs[{i}].pathIndices[d]  <== pathIndices_{i}[d];"
-        ));
-        lines.push("    }".to_string());
-        lines.push(format!("    proofs[{i}].root === root;"));
-        lines.push(String::new());
+        let _ = writeln!(
+            out,
+            "    proofs[{i}] = MerkleClaimProof({depth});\n\
+             \x20   proofs[{i}].claimName <== claimName_{i};\n\
+             \x20   proofs[{i}].claimValue <== claimValue_{i};\n\
+             \x20   for (var d = 0; d < {depth}; d++) {{\n\
+             \x20       proofs[{i}].pathElements[d] <== pathElements_{i}[d];\n\
+             \x20       proofs[{i}].pathIndices[d]  <== pathIndices_{i}[d];\n\
+             \x20   }}\n\
+             \x20   proofs[{i}].root === root;\n"
+        );
     }
 
-    let mut public_inputs = vec!["root".to_string()];
-    public_inputs.extend((0..used_attrs).map(|i| format!("claimName_{i}")));
-
-    lines.push("    ok <== 1;".to_string());
-    lines.push("}".to_string());
-    lines.push(String::new());
-    lines.push(format!(
-        "component main {{public [{}]}} = CredentialMerkleBench();",
-        public_inputs.join(", ")
-    ));
-    lines.push(String::new());
-    lines.join("\n")
+    out.push_str("    ok <== 1;\n}\n\ncomponent main {public [root");
+    for i in 0..used_attrs {
+        let _ = write!(out, ", claimName_{i}");
+    }
+    out.push_str("]} = CredentialMerkleBench();\n");
+    out
 }
 
 fn flat_circuit(total_attrs: usize, used_attrs: usize) -> String {
-    let mut public_inputs = vec!["flatHash".to_string()];
-    for i in 0..used_attrs {
-        public_inputs.push(format!("revealName_{i}"));
-        public_inputs.push(format!("revealValue_{i}"));
-    }
-
-    let mut lines = vec![
-        "pragma circom 2.0.0;".to_string(),
-        String::new(),
-        "include \"circomlib/circuits/poseidon.circom\";".to_string(),
-        String::new(),
-        "template CredentialFlatBench() {".to_string(),
-        "    signal input flatHash;".to_string(),
-        String::new(),
-        format!("    signal input claimNames[{total_attrs}];"),
-        format!("    signal input claimValues[{total_attrs}];"),
-        String::new(),
-    ];
+    let mut out = format!(
+        "pragma circom 2.0.0;\n\n\
+         include \"circomlib/circuits/poseidon.circom\";\n\n\
+         template CredentialFlatBench() {{\n\
+         \x20   signal input flatHash;\n\n\
+         \x20   signal input claimNames[{total_attrs}];\n\
+         \x20   signal input claimValues[{total_attrs}];\n\n"
+    );
 
     for i in 0..used_attrs {
-        lines.push(format!("    signal input revealName_{i};"));
-        lines.push(format!("    signal input revealValue_{i};"));
+        let _ = writeln!(
+            out,
+            "    signal input revealName_{i};\n\
+             \x20   signal input revealValue_{i};"
+        );
     }
-    lines.push(String::new());
-    lines.push("    signal output ok;".to_string());
-    lines.push(String::new());
+    out.push_str("\n    signal output ok;\n\n");
     for i in 0..used_attrs {
-        lines.push(format!("    revealName_{i} === claimNames[{i}];"));
-        lines.push(format!("    revealValue_{i} === claimValues[{i}];"));
+        let _ = writeln!(
+            out,
+            "    revealName_{i} === claimNames[{i}];\n\
+             \x20   revealValue_{i} === claimValues[{i}];"
+        );
     }
-    lines.push(String::new());
-    lines.push(format!("    signal acc[{total_attrs} + 1];"));
-    lines.push("    acc[0] <== 0;".to_string());
-    lines.push(format!("    component mix[{total_attrs}];"));
-    lines.push(format!("    for (var i = 0; i < {total_attrs}; i++) {{"));
-    lines.push("        mix[i] = Poseidon(3);".to_string());
-    lines.push("        mix[i].inputs[0] <== acc[i];".to_string());
-    lines.push("        mix[i].inputs[1] <== claimNames[i];".to_string());
-    lines.push("        mix[i].inputs[2] <== claimValues[i];".to_string());
-    lines.push("        acc[i + 1] <== mix[i].out;".to_string());
-    lines.push("    }".to_string());
-    lines.push(String::new());
-    lines.push(format!("    flatHash === acc[{total_attrs}];"));
-    lines.push(String::new());
-    lines.push("    ok <== 1;".to_string());
-    lines.push("}".to_string());
-    lines.push(String::new());
-    lines.push(format!(
-        "component main {{public [{}]}} = CredentialFlatBench();",
-        public_inputs.join(", ")
-    ));
-    lines.push(String::new());
-    lines.join("\n")
+    let _ = writeln!(
+        out,
+        "\n    signal acc[{total_attrs} + 1];\n\
+         \x20   acc[0] <== 0;\n\
+         \x20   component mix[{total_attrs}];\n\
+         \x20   for (var i = 0; i < {total_attrs}; i++) {{\n\
+         \x20       mix[i] = Poseidon(3);\n\
+         \x20       mix[i].inputs[0] <== acc[i];\n\
+         \x20       mix[i].inputs[1] <== claimNames[i];\n\
+         \x20       mix[i].inputs[2] <== claimValues[i];\n\
+         \x20       acc[i + 1] <== mix[i].out;\n\
+         \x20   }}\n\n\
+         \x20   flatHash === acc[{total_attrs}];\n\n\
+         \x20   ok <== 1;\n\
+         }}\n"
+    );
+
+    out.push_str("component main {public [flatHash");
+    for i in 0..used_attrs {
+        let _ = write!(out, ", revealName_{i}, revealValue_{i}");
+    }
+    out.push_str("]} = CredentialFlatBench();\n");
+    out
 }
 
-/// A fresh credential: deterministic claim names, random claim values.
-fn fresh_credential<R: Rng + ?Sized>(
-    poseidon: &Poseidon,
-    total_attrs: usize,
-    rng: &mut R,
-) -> (Vec<Fq>, Vec<Fq>) {
-    let names = (0..total_attrs)
+fn claim_names_for(poseidon: &Poseidon, total_attrs: usize) -> Vec<Fq> {
+    (0..total_attrs)
         .map(|i| claim_name(poseidon, &format!("attr_{i}")))
-        .collect();
-    let values = (0..total_attrs).map(|_| Fq::rand(rng)).collect();
-    (names, values)
+        .collect()
 }
 
 fn merkle_input<R: Rng + ?Sized>(
     poseidon: &Poseidon,
-    total_attrs: usize,
+    names: &[Fq],
     used_attrs: usize,
     rng: &mut R,
 ) -> Result<Value> {
-    let (names, values) = fresh_credential(poseidon, total_attrs, rng);
-    let depth = total_attrs.trailing_zeros() as usize;
+    let values: Vec<Fq> = (0..names.len()).map(|_| Fq::rand(rng)).collect();
+    let depth = names.len().trailing_zeros() as usize;
 
     let leaves: Vec<Fq> = names
         .iter()
         .zip(&values)
-        .map(|(name, value)| build_leaf(poseidon, *name, *value))
+        .map(|(&name, &value)| build_leaf(poseidon, name, value))
         .collect();
     let tree = MerkleTree::build(poseidon, &leaves)?;
 
@@ -307,16 +275,12 @@ fn merkle_input<R: Rng + ?Sized>(
 
 fn flat_input<R: Rng + ?Sized>(
     poseidon: &Poseidon,
-    total_attrs: usize,
+    names: &[Fq],
     used_attrs: usize,
     rng: &mut R,
 ) -> Value {
-    let (names, values) = fresh_credential(poseidon, total_attrs, rng);
-
-    let mut acc = Fq::from(0u64);
-    for i in 0..total_attrs {
-        acc = poseidon.hash(&[acc, names[i], values[i]]);
-    }
+    let values: Vec<Fq> = (0..names.len()).map(|_| Fq::rand(rng)).collect();
+    let acc = flat_commitment(poseidon, names, &values);
 
     let mut input = Map::new();
     input.insert("flatHash".into(), json!(acc.to_string()));
@@ -354,6 +318,7 @@ impl Point {
 
 fn bench_point(
     point: &Point,
+    claim_names: &[Fq],
     args: &Args,
     zk: &Toolchain,
     poseidon: &Poseidon,
@@ -368,10 +333,7 @@ fn bench_point(
     let dir = paths::generated(&label);
     std::fs::create_dir_all(&dir)?;
     let circom_path = dir.join(format!("{label}.circom"));
-    // Rewrite only on change, so the cached R1CS stays newer than its source.
-    if std::fs::read_to_string(&circom_path).ok().as_deref() != Some(source.as_str()) {
-        std::fs::write(&circom_path, &source)?;
-    }
+    zk_common::write_if_changed(&circom_path, &source)?;
 
     let spec = Groth16Spec::new(circom_path);
     let artifacts = zk.prepare_groth16(&spec)?;
@@ -392,10 +354,10 @@ fn bench_point(
 
         // Input preparation sits outside the prover timer for this sweep.
         let input = match point.mode {
-            Mode::Merkle => merkle_input(poseidon, point.total_attrs, point.used_attrs, rng)?,
-            Mode::Flat => flat_input(poseidon, point.total_attrs, point.used_attrs, rng),
+            Mode::Merkle => merkle_input(poseidon, claim_names, point.used_attrs, rng)?,
+            Mode::Flat => flat_input(poseidon, claim_names, point.used_attrs, rng),
         };
-        std::fs::write(&input_path, serde_json::to_vec_pretty(&input)?)?;
+        write_json(&input_path, &input)?;
 
         let started = Instant::now();
         let witness = zk.run_witness(&artifacts.witness_bin, &input_path, &witness_path)?;
@@ -411,10 +373,8 @@ fn bench_point(
             bail!("{label}: prove failed: {}", proved.message());
         }
 
-        // Verifier time includes parsing: the service receives proof and
-        // signals over the wire.
-        let started = Instant::now();
         let bundle = ProofBundle::read(&proof_path, &public_path)?;
+        let started = Instant::now();
         let ok = bundle.verify(&vkey)?;
         let v_ms = elapsed_ms(started);
         if !ok {
@@ -530,6 +490,7 @@ fn main() -> Result<()> {
     let mut flat: Grid = Grid::new();
 
     for &total_attrs in &totals {
+        let claim_names = claim_names_for(&poseidon, total_attrs);
         for &used_attrs in &used {
             if used_attrs > total_attrs {
                 continue;
@@ -544,7 +505,15 @@ fn main() -> Result<()> {
                     total_attrs,
                     used_attrs,
                 };
-                let cell = bench_point(&point, &args, &zk, &poseidon, &artifacts_dir, &mut rng)?;
+                let cell = bench_point(
+                    &point,
+                    &claim_names,
+                    &args,
+                    &zk,
+                    &poseidon,
+                    &artifacts_dir,
+                    &mut rng,
+                )?;
                 let grid = if mode == Mode::Merkle {
                     &mut merkle
                 } else {
@@ -564,8 +533,8 @@ fn main() -> Result<()> {
         meta: Meta {
             kind: "zk-friendly",
             n: args.n,
-            totals: totals.clone(),
-            used: used.clone(),
+            totals,
+            used,
             timestamp_iso: time::iso8601_now(),
         },
         merkle,

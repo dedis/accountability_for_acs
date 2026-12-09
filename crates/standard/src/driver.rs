@@ -9,6 +9,7 @@ use bench_core::stats::{self, P95};
 use std::collections::BTreeMap;
 
 use anyhow::{bail, Result};
+use clap::{CommandFactory, FromArgMatches, Parser};
 
 use crate::cli::Common;
 use crate::gbench::{self, Meta};
@@ -33,6 +34,22 @@ pub struct Bench {
     pub bin_env: &'static [&'static str],
     /// Native signing, for the signature benchmark.
     pub sign: Option<SignTimer>,
+}
+
+#[derive(Parser)]
+struct FilterArgs {
+    /// Google Benchmark filter regex.
+    #[arg(long)]
+    filter: Option<String>,
+    #[command(flatten)]
+    common: Common,
+}
+
+/// Parses CLI flags with the given help summary and runs `bench`.
+pub fn run_cli(bench: &Bench, about: &'static str) -> Result<()> {
+    let matches = FilterArgs::command().about(about).get_matches();
+    let args = FilterArgs::from_arg_matches(&matches)?;
+    run(bench, args.common, args.filter)
 }
 
 pub fn run(bench: &Bench, common: Common, filter: Option<String>) -> Result<()> {
@@ -61,8 +78,8 @@ pub fn run(bench: &Bench, common: Common, filter: Option<String>) -> Result<()> 
         println!("Filter: {filter}  (env BENCH_FILTER)");
         println!("min_time: {}  (env BENCH_MIN_TIME)", common.min_time);
         println!(
-            "Metric (verbose only): {:?}  (env BENCH_METRIC)",
-            common.metric
+            "Metric (verbose only): {}  (env BENCH_METRIC)",
+            common.metric.as_str()
         );
         println!("Output: {}  (--out / BENCH_OUT)", out_dir.display());
         println!("Warm-up: {}", Common::describe_warmup());
@@ -157,7 +174,7 @@ fn print_per_run_stats(rows: &[gbench::Row], common: &Common) {
         }
     }
 
-    println!("-- Results (printStats) --");
+    println!("-- Per-benchmark results --");
     for (name, series) in &by_name {
         if common.metric.wants_cpu() {
             stats::print_stats(&format!("{name} cpu"), &series.cpu, P95::FloorNMinus1);

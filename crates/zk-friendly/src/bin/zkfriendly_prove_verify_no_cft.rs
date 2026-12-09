@@ -6,8 +6,7 @@
 
 use std::time::Instant;
 
-use anyhow::Result;
-use ark_ec::CurveGroup;
+use anyhow::{bail, Result};
 use clap::Parser;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -19,16 +18,14 @@ use babyjub::poseidon::Poseidon;
 use bench_core::cli::Out;
 use bench_core::report;
 use bench_core::stats::{self, P95};
-use bench_core::time::{self, elapsed_ms};
-use zk_friendly::credential::{
-    claim_name, days_ms, eighteen_years_ms, flat_commitment, point_strings, write_json,
-    BASE_NOW_MS, NUM_ATTRS,
-};
+use bench_core::time::elapsed_ms;
+use zk_friendly::credential::{claim_name, flat_commitment, point_strings, write_json};
 use zk_friendly::groth16::{ProofBundle, VerifyingKey};
 use zk_friendly::hash::utf8_to_field;
 use zk_friendly::paths;
-use zk_friendly::summary::{AvgMs, Meta, Results, StatsMs, TimingSummary};
+use zk_friendly::summary::TimingSummary;
 use zk_friendly::zk_common::{self, Groth16Spec, IterArgs, Toolchain};
+use zk_friendly::{days_ms, eighteen_years_ms, BASE_NOW_MS, NUM_ATTRS};
 
 const VARIANT: &str = "prove_verify_no_cft";
 
@@ -92,7 +89,7 @@ impl Credential {
 
         let issuer = SecretKey::rand(rng);
         let hw = SecretKey::rand(rng);
-        let hw_pub = hw.public_key().into_affine();
+        let hw_pub = hw.public_key_affine();
         let nonce = rand_scalar(rng);
 
         let claim_names = LABELS.map(|label| claim_name(poseidon, label));
@@ -120,7 +117,7 @@ impl Credential {
             birth_date_ms,
             valid_from_ms,
             valid_until_ms,
-            issuer_pub: issuer.public_key().into_affine(),
+            issuer_pub: issuer.public_key_affine(),
             hw_pub,
             nonce: nonce.to_string(),
             claim_names,
@@ -325,36 +322,12 @@ fn main() -> Result<()> {
     }
 
     let successful = witness_ms.len();
-    let prover_total = stats::add_series(&witness_ms, &prove_ms);
-    let full_cycle = stats::add_series(&prover_total, &verify_ms);
-
-    let summary = TimingSummary {
-        meta: Meta {
-            kind: "zk-friendly",
-            variant: VARIANT,
-            n: args.iters.n,
-            credential_mode: "init_once_per_show_refresh",
-            timestamp_iso: time::iso8601_now(),
-        },
-        results: Results {
-            successful_iters: successful,
-        },
-        avg_ms: AvgMs {
-            witness: stats::mean(&witness_ms),
-            prove: stats::mean(&prove_ms),
-            verify: stats::mean(&verify_ms),
-        },
-        stats_ms: StatsMs {
-            witness: stats::summary_ms(&witness_ms, P95::FloorN),
-            prove: stats::summary_ms(&prove_ms, P95::FloorN),
-            verify: stats::summary_ms(&verify_ms, P95::FloorN),
-            prover_total: stats::summary_ms(&prover_total, P95::FloorN),
-            full_cycle: stats::summary_ms(&full_cycle, P95::FloorN),
-        },
-    };
+    let summary = TimingSummary::from_series(VARIANT, args.iters.n, &witness_ms, &prove_ms, &verify_ms);
     let written = report::write(&args.out.dir(paths::STACK, VARIANT), &summary)?;
 
     if args.verbose && successful > 0 {
+        let prover_total = stats::add_series(&witness_ms, &prove_ms);
+        let full_cycle = stats::add_series(&prover_total, &verify_ms);
         stats::print_stats("witness", &witness_ms, P95::FloorN);
         stats::print_stats("prove", &prove_ms, P95::FloorN);
         stats::print_stats("verify", &verify_ms, P95::FloorN);
@@ -383,7 +356,7 @@ fn main() -> Result<()> {
     }
 
     if failures > 0 {
-        std::process::exit(1);
+        bail!("{failures} iteration(s) failed");
     }
     Ok(())
 }

@@ -450,7 +450,7 @@ fn regenerate_lwe_mpc(benchmark: &str, runs: &[LweRun], prefix: &Path) -> Result
         &summary_rows,
     )?;
 
-    let (formula, fit_row) = if benchmark == "lwe-link-decrypt" {
+    let formula = if benchmark == "lwe-link-decrypt" {
         let model = stats::fit_pairwise_model(
             &runs.iter().map(|r| r.set_size).collect::<Vec<_>>(),
             &runs.iter().map(LweRun::total_ms).collect::<Vec<_>>(),
@@ -469,7 +469,7 @@ fn regenerate_lwe_mpc(benchmark: &str, runs: &[LweRun], prefix: &Path) -> Result
             runs.len().to_string(),
         ];
         csv::write(&with_suffix(prefix, "_fit.csv"), &MPC_FIT_HEADERS, &[row])?;
-        (formula, true)
+        formula
     } else {
         let samples: Vec<Sample> = runs
             .iter()
@@ -492,9 +492,8 @@ fn regenerate_lwe_mpc(benchmark: &str, runs: &[LweRun], prefix: &Path) -> Result
                 samples.len().to_string(),
             ]],
         )?;
-        (formula, true)
+        formula
     };
-    let _ = fit_row;
 
     Ok(Report {
         sizes,

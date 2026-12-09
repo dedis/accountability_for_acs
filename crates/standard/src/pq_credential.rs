@@ -20,15 +20,12 @@ macro_rules! scheme {
     (
         $name:literal,
         $tag:literal,
-        $variant:literal,
         $program:literal,
         $revoc_program:literal,
         $attr_program:literal
     ) => {
         /// Human-readable signature name (e.g. `"ML-DSA-65"`).
         pub const SCHEME_NAME: &str = $name;
-        /// Short benchmark filter tag (`"MLDSA"`, `"SLHs"`, or `"SLHf"`).
-        pub const SCHEME_TAG: &str = $tag;
         /// Revocation credential proof executable path under the build tree.
         pub const REVOC_TEST_NAME: &str =
             concat!("circuits/tests/pq/credential/", $revoc_program);
@@ -47,7 +44,7 @@ macro_rules! scheme {
                 $name,
                 " issuer and C4 signatures, Module-LWE encryption)"
             ),
-            variant: concat!("pq_prove_verify_", $variant),
+            variant: "prove_verify",
             default_filter: concat!("BM_Combined_PQCred_", $tag, "_Cft$"),
             test_name: concat!("circuits/tests/pq/credential/", $program),
             bin_env: &["LONGFELLOW_PQ_CREDENTIAL_BENCH_BIN", "LONGFELLOW_CRED_BENCH_BIN"],
@@ -62,7 +59,7 @@ macro_rules! scheme {
                 $name,
                 " issuer and hardware-key signatures)"
             ),
-            variant: concat!("pq_prove_verify_no_cft_", $variant),
+            variant: "prove_verify_no_cft",
             default_filter: concat!("BM_Combined_PQCred_", $tag, "_NoCft$"),
             test_name: concat!("circuits/tests/pq/credential/", $program),
             bin_env: &[
@@ -79,7 +76,6 @@ macro_rules! scheme {
 scheme!(
     "ML-DSA-65",
     "MLDSA",
-    "ml_dsa65",
     "pq_credential_test",
     "pq_revocation_test",
     "pq_attr_commitment_test"
@@ -88,7 +84,6 @@ scheme!(
 scheme!(
     "ML-DSA-87",
     "MLDSA",
-    "ml_dsa87",
     "pq_credential_5_test",
     "pq_revocation_5_test",
     "pq_attr_commitment_5_test"
@@ -101,7 +96,6 @@ scheme!(
 scheme!(
     "SLH-DSA-SHAKE-192s",
     "SLHs",
-    "slh_dsa_shake_192s",
     "pq_credential_test",
     "pq_revocation_test",
     "pq_attr_commitment_test"
@@ -110,7 +104,6 @@ scheme!(
 scheme!(
     "SLH-DSA-SHAKE-256s",
     "SLHs",
-    "slh_dsa_shake_256s",
     "pq_credential_5_test",
     "pq_revocation_5_test",
     "pq_attr_commitment_5_test"
@@ -119,7 +112,6 @@ scheme!(
 scheme!(
     "SLH-DSA-SHAKE-192f",
     "SLHf",
-    "slh_dsa_shake_192f",
     "pq_credential_test",
     "pq_revocation_test",
     "pq_attr_commitment_test"
@@ -128,7 +120,6 @@ scheme!(
 scheme!(
     "SLH-DSA-SHAKE-256f",
     "SLHf",
-    "slh_dsa_shake_256f",
     "pq_credential_5_test",
     "pq_revocation_5_test",
     "pq_attr_commitment_5_test"

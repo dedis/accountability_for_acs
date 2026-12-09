@@ -14,6 +14,7 @@ use serde::Serialize;
 
 use bench_core::cli::Out;
 use bench_core::report;
+use bench_core::stats::{fit_depth, packed_merkle_depth, DepthFit};
 use zk_friendly::paths;
 
 /// Compressed BN254 Groth16 proof: `G1 || G2 || G1`.
@@ -22,9 +23,6 @@ const GROTH16_COMPRESSED: usize = 32 + 64 + 32;
 const CFT_FIELD_ELEMENTS: usize = 9;
 const CFT_BYTES: usize = CFT_FIELD_ELEMENTS * 32;
 const FIELD_BYTES: usize = 32;
-const BITS_PER_LEAF: u32 = 253;
-/// Packed depth for a population of 2^29 at 253 bits per leaf.
-const DEPTH_AT_2_29: f64 = 22.0;
 
 #[derive(Parser)]
 #[command(about = "Communication-cost report for the Circom / Groth16 stack")]
@@ -85,16 +83,6 @@ struct Revocation {
 }
 
 #[derive(Serialize)]
-struct DepthFit {
-    formula: String,
-    r2: f64,
-    #[serde(rename = "maxAbsRelErrorPct")]
-    max_abs_rel_error_pct: f64,
-    #[serde(rename = "extrapolated_2_29_d22_bytes")]
-    extrapolated_2_29_d22_bytes: i64,
-}
-
-#[derive(Serialize)]
 struct WithRevocation {
     #[serde(flatten)]
     revocation: Revocation,
@@ -117,75 +105,12 @@ struct Report {
     with_revocation: WithRevocation,
 }
 
-/// Packed Merkle depth for `2^revoc_log2` credentials.
-fn packed_depth(revoc_log2: u32) -> u32 {
-    (1u64 << revoc_log2)
-        .div_ceil(u64::from(BITS_PER_LEAF))
-        .next_power_of_two()
-        .trailing_zeros()
-}
-
-/// Linear fit `|π| ≈ a·d + b` over packed Merkle depth `d`.
 fn fit_vs_depth(rows: &[ScaleRow]) -> Option<DepthFit> {
-    let n = rows.len();
-    if n < 2 {
-        return None;
-    }
-
-    let xs: Vec<f64> = rows.iter().map(|r| f64::from(r.merkle_depth)).collect();
-    let ys: Vec<f64> = rows
+    let points: Vec<(f64, f64)> = rows
         .iter()
-        .map(|r| r.serialized_proof_bytes as f64)
+        .map(|r| (f64::from(r.merkle_depth), r.serialized_proof_bytes as f64))
         .collect();
-
-    let sum_x: f64 = xs.iter().sum();
-    let sum_y: f64 = ys.iter().sum();
-    let sum_xx: f64 = xs.iter().map(|x| x * x).sum();
-    let sum_xy: f64 = xs.iter().zip(&ys).map(|(x, y)| x * y).sum();
-
-    let n_f = n as f64;
-    let denom = n_f * sum_xx - sum_x * sum_x;
-    if denom == 0.0 {
-        return None;
-    }
-    let a = (n_f * sum_xy - sum_x * sum_y) / denom;
-    let b = (sum_y - a * sum_x) / n_f;
-
-    let mean_y = sum_y / n_f;
-    let mut ss_res = 0.0;
-    let mut ss_tot = 0.0;
-    let mut max_abs_rel = 0.0f64;
-    for (x, y) in xs.iter().zip(&ys) {
-        let err = y - (a * x + b);
-        ss_res += err * err;
-        ss_tot += (y - mean_y).powi(2);
-        max_abs_rel = max_abs_rel.max(err.abs() / y);
-    }
-
-    Some(DepthFit {
-        formula: format!(
-            "|pi| ≈ {}*d + {} bytes  (~{:.1} KB*d + {:.0} KB)",
-            a.round(),
-            b.round(),
-            a / 1024.0,
-            b / 1024.0
-        ),
-        r2: round_to(
-            if ss_tot == 0.0 {
-                1.0
-            } else {
-                1.0 - ss_res / ss_tot
-            },
-            4,
-        ),
-        max_abs_rel_error_pct: round_to(max_abs_rel * 100.0, 2),
-        extrapolated_2_29_d22_bytes: (a * DEPTH_AT_2_29 + b).round() as i64,
-    })
-}
-
-fn round_to(value: f64, decimals: i32) -> f64 {
-    let scale = 10f64.powi(decimals);
-    (value * scale).round() / scale
+    fit_depth(&points)
 }
 
 /// Runs a sibling benchmark binary from the same build directory.
@@ -289,15 +214,16 @@ fn measure_revocation(scales: &[u32], out_dir: &Path) -> Result<Revocation> {
     let mut by_scale = Vec::with_capacity(scales.len());
     let mut public_inputs_bytes = None;
     for &revoc_log2 in scales {
-        let public_json = artifacts
-            .join(format!("l{revoc_log2}"))
-            .join("iter_0000")
-            .join("public.json");
-        let bytes = public_signal_count(&public_json)? * FIELD_BYTES;
-        public_inputs_bytes.get_or_insert(bytes);
+        if public_inputs_bytes.is_none() {
+            let public_json = artifacts
+                .join(format!("l{revoc_log2}"))
+                .join("iter_0000")
+                .join("public.json");
+            public_inputs_bytes = Some(public_signal_count(&public_json)? * FIELD_BYTES);
+        }
         by_scale.push(ScaleRow {
             revoc_log2,
-            merkle_depth: packed_depth(revoc_log2),
+            merkle_depth: packed_merkle_depth(revoc_log2),
             serialized_proof_bytes: GROTH16_COMPRESSED,
         });
     }
@@ -320,8 +246,8 @@ fn main() -> Result<()> {
     let revocation = measure_revocation(&args.revoc_log2, &out_dir)?;
     let fit = fit_vs_depth(&revocation.by_scale);
 
-    write_pretty(&out_dir.join("cft_only.json"), &cft_only)?;
-    write_pretty(&out_dir.join("revocation.json"), &revocation)?;
+    report::write_file(&out_dir.join("cft_only.json"), &cft_only)?;
+    report::write_file(&out_dir.join("revocation.json"), &revocation)?;
 
     let report = Report {
         meta: Meta {
@@ -333,17 +259,12 @@ fn main() -> Result<()> {
             fit_vs_depth: fit,
         },
     };
-    let written = report::write(&out_dir, &report)?;
+    let pretty = serde_json::to_string_pretty(&report)?;
+    let written = out_dir.join("summary.json");
+    std::fs::write(&written, format!("{pretty}\n"))?;
 
     println!("\n=== communication-size summary ===");
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    println!("{pretty}");
     println!("\nWrote {}", written.display());
-    Ok(())
-}
-
-fn write_pretty<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let mut body = serde_json::to_vec_pretty(value)?;
-    body.push(b'\n');
-    std::fs::write(path, body).with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }

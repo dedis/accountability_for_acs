@@ -6,11 +6,12 @@ use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
 use bench_core::stats::{self, SummaryMs, P95};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// One `benchmarks[]` entry, kept as a map because Google Benchmark writes the
 /// user counters (`prove_ns`, `verify_ns`) as extra top-level keys.
+#[derive(Deserialize)]
 pub struct Row(Map<String, Value>);
 
 impl Row {
@@ -43,8 +44,14 @@ impl Row {
 /// Reads a `--benchmark_out` JSON file.
 ///
 /// The binary may print before the JSON object, so the outermost braces are
-/// located first, as the JS did.
+/// located first.
 pub fn read_report(path: &Path) -> Result<Vec<Row>> {
+    #[derive(Deserialize)]
+    struct RawReport {
+        #[serde(default)]
+        benchmarks: Vec<Row>,
+    }
+
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("read Google Benchmark JSON output {}", path.display()))?;
 
@@ -59,17 +66,9 @@ pub fn read_report(path: &Path) -> Result<Vec<Row>> {
         bail!("malformed JSON object in {}", path.display());
     }
 
-    let report: Value =
+    let report: RawReport =
         serde_json::from_str(&text[start..=end]).context("parse Google Benchmark JSON")?;
-    Ok(report
-        .get("benchmarks")
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| row.as_object().cloned().map(Row))
-                .collect()
-        })
-        .unwrap_or_default())
+    Ok(report.benchmarks)
 }
 
 /// Converts a Google Benchmark duration into milliseconds.
@@ -109,11 +108,6 @@ pub fn parse_min_time_seconds(raw: &str) -> Result<f64> {
         .parse::<f64>()
         .map(|v| v * scale)
         .map_err(|_| anyhow::anyhow!("invalid BENCH_MIN_TIME / --min_time: {raw}"))
-}
-
-/// The canonical `<seconds>s` form recorded in the summary metadata.
-pub fn format_min_time_for_meta(raw: &str) -> Result<String> {
-    Ok(format!("{}s", parse_min_time_seconds(raw)?))
 }
 
 /// Older Google Benchmark builds reject the `s` suffix on `--benchmark_min_time`.
@@ -176,11 +170,7 @@ pub struct Combined {
 
 impl Combined {
     pub fn full_cycle_ms(&self) -> Vec<f64> {
-        self.prove_ms
-            .iter()
-            .zip(&self.verify_ms)
-            .map(|(p, v)| p + v)
-            .collect()
+        stats::add_series(&self.prove_ms, &self.verify_ms)
     }
 }
 
@@ -296,7 +286,6 @@ mod tests {
         assert_eq!(parse_min_time_seconds("50ms").unwrap(), 0.05);
         assert_eq!(parse_min_time_seconds("500us").unwrap(), 0.0005);
         assert!(parse_min_time_seconds("fast").is_err());
-        assert_eq!(format_min_time_for_meta("50ms").unwrap(), "0.05s");
     }
 
     #[test]
@@ -317,13 +306,7 @@ mod tests {
     }
 
     fn rows_from(json: &str) -> Vec<Row> {
-        serde_json::from_str::<Value>(json)
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| Row(v.as_object().unwrap().clone()))
-            .collect()
+        serde_json::from_str(json).unwrap()
     }
 
     #[test]
@@ -347,15 +330,5 @@ mod tests {
     fn rollup_is_none_without_combined_rows() {
         let rows = rows_from(r#"[{"name":"BM_Other","real_time":1.0}]"#);
         assert!(rollup_combined(&rows).is_none());
-    }
-
-    #[test]
-    fn summary_uses_the_js_percentile_index() {
-        // floor((4 - 1) * 0.95) == 2
-        let s = stats::summary_ms(&[4.0, 1.0, 3.0, 2.0], P95::FloorNMinus1).unwrap();
-        assert_eq!(s.p95_ms, 3.0);
-        assert_eq!(s.median_ms, 2.5);
-        assert_eq!(s.min_ms, 1.0);
-        assert_eq!(s.max_ms, 4.0);
     }
 }

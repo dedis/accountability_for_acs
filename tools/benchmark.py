@@ -69,8 +69,8 @@ PASS_ENV = (
 BENCHES = ("prove_verify", "prove_verify_no_cft", "prove_verify_revocation",
            "merkle_vs_flat", "communication_size")
 PROVE_BENCHES = BENCHES[:3]
-# pq build only: the signature proof and the post-quantum credential proofs.
-STANDARD_BENCHES = BENCHES + ("signature", "pq_prove_verify", "pq_prove_verify_no_cft")
+# pq build only: the standalone signature proof benchmark.
+STANDARD_BENCHES = BENCHES + ("signature",)
 
 
 def run(cmd: list[str], **kwargs) -> int:

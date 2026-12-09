@@ -3,19 +3,19 @@
 # Compile: ./compile.py lwe_link_decrypt <N> <TAU>
 #
 # Post-quantum link-then-decrypt (crates/revocation/src/lwe_cft.rs) over
-# Module-LWE decryption shares from the three authorities:
-#   1. Combines d0 + d1 + d2 mod Q and rounds to 768 secret bits (ID || r2)
-#      for each of the N CFTs without revealing any bit.
-#   2. Packs each 512-bit ID into 22 chunks of up to 24 bits and evaluates
-#      pairwise ID equality in secret-shared arithmetic.
-#   3. Computes keep[i] = (count[i] >= TAU) and reveals only keep[i] and
-#      masked 32-bit words keep[i] * word[i][k]. Non-recurring CFTs print
-#      zero words so their ID and r2 stay hidden.
+# Module-LWE decryption shares from the three authorities in O(1) MPC rounds:
+#   1. Vectorized combination of all N * 768 share coefficients (d0 + d1 + d2
+#      mod Q) and rounding to secret bits (ID || r2), without revealing any bit.
+#   2. Local packing of each 512-bit ID into 22 chunks of up to 24 bits and
+#      single-round vectorized pairwise equality across all N*(N-1)/2 pairs.
+#   3. Vectorized threshold test keep[i] = (count[i] >= TAU) and single-round
+#      masked reveal of 24 * 32-bit words keep[i] * word[i][k]. Non-recurring
+#      CFTs print zero words so their ID and r2 stay hidden.
 #
 # Inputs: party p (0 police, 1 judge, 2 NGO) gives, for each CFT in order,
 # its 768 share coefficients in [0, Q), slot by slot.
 
-from Compiler.types import sint
+from Compiler.types import sint, cint
 from Compiler.library import print_ln, for_range
 
 N = int(program.args[1])
@@ -28,52 +28,98 @@ ID_BITS = 512
 CHUNK_BITS = 24
 CHUNKS = (ID_BITS + CHUNK_BITS - 1) // CHUNK_BITS  # 22 chunks (21*24 + 8 = 512)
 WORDS = COEFFS // 32  # 24 words of 32 bits
+PAIRS = N * (N - 1) // 2
 
 # Every compared value lies in (-2^24, 3q) with 3q < 2^25: 27-bit signed
-# comparisons hold all differences with full headroom in prime and Z_{2^64}.
+# comparisons hold all differences with full headroom.
 program.set_bit_length(27)
 
+# 1. Decrypt all N CFTs in one parallel vector batch.
+total_coeffs = N * COEFFS
+x = sint.get_input_from(0, size=total_coeffs)
+x = x + sint.get_input_from(1, size=total_coeffs)
+x = x + sint.get_input_from(2, size=total_coeffs)
+w = x - (x >= Q) * Q - (x >= 2 * Q) * Q
+
+bits = sint.Matrix(N, COEFFS)
+bits.assign_vector((w > LO) * (w < HI))
+
+# 2. Pack IDs (22 chunks) and messages (24 words) with pure local linear ops.
 id_chunks = sint.Matrix(N, CHUNKS)
 msg_words = sint.Matrix(N, WORDS)
-bits = sint.Array(COEFFS)
 
 
 @for_range(N)
 def _(i):
-    x = sint.get_input_from(0, size=COEFFS)
-    x = x + sint.get_input_from(1, size=COEFFS)
-    x = x + sint.get_input_from(2, size=COEFFS)
-    w = x - (x >= Q) * Q - (x >= 2 * Q) * Q
-    bits.assign_vector((w > LO) * (w < HI))
-
     for c in range(CHUNKS):
         start = c * CHUNK_BITS
         width = min(CHUNK_BITS, ID_BITS - start)
-        id_chunks[i][c] = sum(bits[start + t] * (1 << t) for t in range(width))
-
+        id_chunks[i][c] = sum(bits[i][start + t] * (1 << t) for t in range(width))
     for k in range(WORDS):
-        msg_words[i][k] = sum(bits[32 * k + t] * (1 << t) for t in range(32))
+        msg_words[i][k] = sum(bits[i][32 * k + t] * (1 << t) for t in range(32))
 
 
+# 3. Pairwise ID equality across all PAIRS in two vectorized rounds.
 counts = sint.Array(N)
 counts.assign_all(1)
 
+if PAIRS > 0:
+    left = sint.Matrix(PAIRS, CHUNKS)
+    right = sint.Matrix(PAIRS, CHUNKS)
+
+    @for_range(N)
+    def _(i):
+        base = i * (2 * N - i - 1) // 2
+
+        @for_range(i + 1, N)
+        def _(j):
+            p = base + (j - i - 1)
+            left[p].assign_vector(id_chunks[i].get_vector())
+            right[p].assign_vector(id_chunks[j].get_vector())
+
+    eq_mat = sint.Matrix(PAIRS, CHUNKS)
+    eq_mat.assign_vector((left.get_vector() - right.get_vector()) == 0)
+
+    chunk_sums = sint.Array(PAIRS)
+
+    @for_range(PAIRS)
+    def _(p):
+        chunk_sums[p] = sum(eq_mat[p][c] for c in range(CHUNKS))
+
+    pair_eq = sint.Array(PAIRS)
+    pair_eq.assign_vector(chunk_sums.get_vector() == CHUNKS)
+
+    @for_range(N)
+    def _(i):
+        base = i * (2 * N - i - 1) // 2
+
+        @for_range(i + 1, N)
+        def _(j):
+            eq = pair_eq[base + (j - i - 1)]
+            counts[i] = counts[i] + eq
+            counts[j] = counts[j] + eq
+
+# 4. Vectorized threshold test and masked reveal.
+keep = sint.Array(N)
+keep.assign_vector(counts.get_vector() >= TAU)
+
+keep_rep = sint.Matrix(N, WORDS)
+
 
 @for_range(N)
 def _(i):
-    @for_range(i + 1, N)
-    def _(j):
-        diffs = id_chunks[i].get_vector() - id_chunks[j].get_vector()
-        eq_chunks = (diffs == 0)
-        eq = (sum(eq_chunks) == CHUNKS)
-        counts[i] = counts[i] + eq
-        counts[j] = counts[j] + eq
+    keep_rep[i].assign_all(keep[i])
+
+
+keep_c = cint.Array(N)
+keep_c.assign_vector(keep.get_vector().reveal())
+
+masked = cint.Matrix(N, WORDS)
+masked.assign_vector((msg_words.get_vector() * keep_rep.get_vector()).reveal())
 
 
 @for_range(N)
 def _(i):
-    keep = (counts[i] >= TAU)
-    keep_c = keep.reveal()
-    masked = (msg_words[i].get_vector() * keep).reveal()
-    print_ln('row_%s=%s', i, keep_c)
-    print_ln('cft_%s=' + ','.join(['%s'] * WORDS), i, *masked)
+    print_ln('row_%s=%s', i, keep_c[i])
+    words = [masked[i][k] for k in range(WORDS)]
+    print_ln('cft_%s=' + ','.join(['%s'] * WORDS), i, *words)

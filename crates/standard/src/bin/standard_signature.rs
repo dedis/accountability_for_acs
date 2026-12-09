@@ -18,93 +18,82 @@
 //! scheme, with the signer of `pqc` (fips204 / fips205).
 
 use anyhow::Result;
-use clap::Parser;
 use pqc::sig::Selected;
-use standard::cli::Common;
 use standard::driver::{self, Bench};
 use standard::sign::sign_ms;
 
+macro_rules! sig_bench {
+    ($backend:expr, $variant:literal, $filter:literal, $test:literal) => {
+        const BENCH: Bench = Bench {
+            backend: $backend,
+            variant: $variant,
+            default_filter: $filter,
+            test_name: $test,
+            bin_env: &["LONGFELLOW_SIGNATURE_BENCH_BIN"],
+            sign: Some(sign_ms::<Selected>),
+        };
+    };
+}
+
 #[cfg(all(not(feature = "slh-dsa"), not(feature = "level-5")))]
-const BENCH: Bench = Bench {
-    backend: "Longfellow - ml_dsa_65_zk_test (ML-DSA-65 verify on mu; Fq^12, 192-bit soundness)",
-    variant: "ml_dsa65",
-    default_filter: "BM_MLDSA65ZK_Combined",
-    test_name: "circuits/tests/pq/ml_dsa/ml_dsa_65_zk_test",
-    bin_env: &["LONGFELLOW_SIGNATURE_BENCH_BIN"],
-    sign: Some(sign_ms::<Selected>),
-};
+sig_bench!(
+    "Longfellow - ml_dsa_65_zk_test (ML-DSA-65 verify on mu; Fq^12, 192-bit soundness)",
+    "ml_dsa65",
+    "BM_MLDSA65ZK_Combined",
+    "circuits/tests/pq/ml_dsa/ml_dsa_65_zk_test"
+);
 
 #[cfg(all(not(feature = "slh-dsa"), feature = "level-5"))]
-const BENCH: Bench = Bench {
-    backend: "Longfellow - ml_dsa_87_zk_test (ML-DSA-87 verify on mu; Fq^12, 256-bit soundness)",
-    variant: "ml_dsa87",
-    default_filter: "BM_MLDSA87ZK_Combined",
-    test_name: "circuits/tests/pq/ml_dsa/ml_dsa_87_zk_test",
-    bin_env: &["LONGFELLOW_SIGNATURE_BENCH_BIN"],
-    sign: Some(sign_ms::<Selected>),
-};
+sig_bench!(
+    "Longfellow - ml_dsa_87_zk_test (ML-DSA-87 verify on mu; Fq^12, 256-bit soundness)",
+    "ml_dsa87",
+    "BM_MLDSA87ZK_Combined",
+    "circuits/tests/pq/ml_dsa/ml_dsa_87_zk_test"
+);
 
 #[cfg(all(
     feature = "slh-dsa",
     not(feature = "slh-dsa-f"),
     not(feature = "level-5")
 ))]
-const BENCH: Bench = Bench {
-    backend: "Longfellow - slh_dsa_zk_test \
-              (SLH-DSA-SHAKE-192s verify on a private message; GF(2^256), 5,748 copies)",
-    variant: "slh_dsa_shake_192s",
-    default_filter: "SLHDSA_SHAKE_192s$",
-    test_name: "circuits/tests/pq/slh_dsa/slh_dsa_zk_test",
-    bin_env: &["LONGFELLOW_SIGNATURE_BENCH_BIN"],
-    sign: Some(sign_ms::<Selected>),
-};
+sig_bench!(
+    "Longfellow - slh_dsa_zk_test \
+     (SLH-DSA-SHAKE-192s verify on a private message; GF(2^256), 5,748 copies)",
+    "slh_dsa_shake_192s",
+    "SLHDSA_SHAKE_192s$",
+    "circuits/tests/pq/slh_dsa/slh_dsa_zk_test"
+);
 
 #[cfg(all(feature = "slh-dsa", not(feature = "slh-dsa-f"), feature = "level-5"))]
-const BENCH: Bench = Bench {
-    backend: "Longfellow - slh_dsa_zk_5_test \
-              (SLH-DSA-SHAKE-256s verify on a private message; GF(2^384), 8,578 copies)",
-    variant: "slh_dsa_shake_256s",
-    default_filter: "SLHDSA_SHAKE_256s$",
-    test_name: "circuits/tests/pq/slh_dsa/slh_dsa_zk_5_test",
-    bin_env: &["LONGFELLOW_SIGNATURE_BENCH_BIN"],
-    sign: Some(sign_ms::<Selected>),
-};
+sig_bench!(
+    "Longfellow - slh_dsa_zk_5_test \
+     (SLH-DSA-SHAKE-256s verify on a private message; GF(2^384), 8,578 copies)",
+    "slh_dsa_shake_256s",
+    "SLHDSA_SHAKE_256s$",
+    "circuits/tests/pq/slh_dsa/slh_dsa_zk_5_test"
+);
 
 #[cfg(all(feature = "slh-dsa-f", not(feature = "level-5")))]
-const BENCH: Bench = Bench {
-    backend: "Longfellow - slh_dsa_zk_test \
-              (SLH-DSA-SHAKE-192f verify on a private message; GF(2^256), 17,421 copies)",
-    variant: "slh_dsa_shake_192f",
-    default_filter: "SLHDSA_SHAKE_192f$",
-    test_name: "circuits/tests/pq/slh_dsa/slh_dsa_zk_test",
-    bin_env: &["LONGFELLOW_SIGNATURE_BENCH_BIN"],
-    sign: Some(sign_ms::<Selected>),
-};
+sig_bench!(
+    "Longfellow - slh_dsa_zk_test \
+     (SLH-DSA-SHAKE-192f verify on a private message; GF(2^256), 17,421 copies)",
+    "slh_dsa_shake_192f",
+    "SLHDSA_SHAKE_192f$",
+    "circuits/tests/pq/slh_dsa/slh_dsa_zk_test"
+);
 
 #[cfg(all(feature = "slh-dsa-f", feature = "level-5"))]
-const BENCH: Bench = Bench {
-    backend: "Longfellow - slh_dsa_zk_5_test \
-              (SLH-DSA-SHAKE-256f verify on a private message; GF(2^384), 17,803 copies)",
-    variant: "slh_dsa_shake_256f",
-    default_filter: "SLHDSA_SHAKE_256f$",
-    test_name: "circuits/tests/pq/slh_dsa/slh_dsa_zk_5_test",
-    bin_env: &["LONGFELLOW_SIGNATURE_BENCH_BIN"],
-    sign: Some(sign_ms::<Selected>),
-};
-
-#[derive(Parser)]
-#[command(
-    about = "Longfellow prove/verify benchmark for the signature scheme chosen at build time"
-)]
-struct Args {
-    /// Google Benchmark filter regex.
-    #[arg(long)]
-    filter: Option<String>,
-    #[command(flatten)]
-    common: Common,
-}
+sig_bench!(
+    "Longfellow - slh_dsa_zk_5_test \
+     (SLH-DSA-SHAKE-256f verify on a private message; GF(2^384), 17,803 copies)",
+    "slh_dsa_shake_256f",
+    "SLHDSA_SHAKE_256f$",
+    "circuits/tests/pq/slh_dsa/slh_dsa_zk_5_test"
+);
 
 fn main() -> Result<()> {
-    let args = Args::parse();
-    driver::run(&BENCH, args.common, args.filter)
+    driver::run_cli(
+        &BENCH,
+        "Longfellow prove/verify benchmark for the signature scheme chosen at build time",
+    )
 }

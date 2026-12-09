@@ -3,15 +3,10 @@
 //! Without `pq`, uses classical P-256 ECDSA and SHA-256.
 
 use anyhow::Result;
-use clap::Parser;
-use standard::cli::Common;
 use standard::driver::{self, Bench};
 
 #[cfg(feature = "pq")]
-const BENCH: Bench = Bench {
-    variant: "prove_verify_no_cft",
-    ..standard::pq_credential::NO_CFT
-};
+const BENCH: Bench = standard::pq_credential::NO_CFT;
 
 #[cfg(not(feature = "pq"))]
 const BENCH: Bench = Bench {
@@ -23,17 +18,9 @@ const BENCH: Bench = Bench {
     sign: None,
 };
 
-#[derive(Parser)]
-#[command(about = "Longfellow prove/verify benchmark for the no-CFT age-check baseline")]
-struct Args {
-    /// Google Benchmark filter regex.
-    #[arg(long)]
-    filter: Option<String>,
-    #[command(flatten)]
-    common: Common,
-}
-
 fn main() -> Result<()> {
-    let args = Args::parse();
-    driver::run(&BENCH, args.common, args.filter)
+    driver::run_cli(
+        &BENCH,
+        "Longfellow prove/verify benchmark for the no-CFT age-check baseline",
+    )
 }
