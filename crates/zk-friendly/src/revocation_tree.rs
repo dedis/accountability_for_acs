@@ -5,7 +5,9 @@
 //! tree collapses to one hash per level. Witness generation is `O(depth)`
 //! instead of `O(leaves)`.
 
+#[cfg(feature = "classical")]
 use babyjub::curve::Fq;
+#[cfg(feature = "classical")]
 use babyjub::poseidon::Poseidon;
 
 /// Number of leaves needed for `population` credentials at `bits_per_leaf`,
@@ -22,7 +24,7 @@ pub fn packed_merkle_depth(population: u64, bits_per_leaf: u32) -> u32 {
 
 /// A uniform all-zero tree: `level_hash[i]` is the value of every node at
 /// level `i`, and `level_hash[depth]` is the root.
-pub struct PackedTree<T = Fq> {
+pub struct PackedTree<T> {
     level_hash: Vec<T>,
     pub depth: u32,
     pub bits_per_leaf: u32,
@@ -37,7 +39,7 @@ impl<T: Copy> PackedTree<T> {
         zero: T,
         node: impl Fn(&T, &T) -> T,
     ) -> Self {
-        let depth = packed_leaf_count(population, bits_per_leaf).trailing_zeros();
+        let depth = packed_merkle_depth(population, bits_per_leaf);
         let mut level_hash = Vec::with_capacity(depth as usize + 1);
         level_hash.push(zero);
         for i in 0..depth as usize {
@@ -68,7 +70,8 @@ impl<T: Copy> PackedTree<T> {
     }
 }
 
-impl PackedTree {
+#[cfg(feature = "classical")]
+impl PackedTree<Fq> {
     pub fn build(poseidon: &Poseidon, population: u64, bits_per_leaf: u32) -> Self {
         Self::from_zero(population, bits_per_leaf, Fq::from(0u64), |l, r| {
             poseidon.hash(&[*l, *r])
@@ -96,6 +99,7 @@ impl PackedTree {
 }
 
 /// The revocation half of a witness input, as decimal strings.
+#[cfg(feature = "classical")]
 pub struct PackedProof {
     pub leaf_index: String,
     pub bit_index: String,
@@ -118,6 +122,7 @@ mod tests {
         assert_eq!(packed_merkle_depth(1 << 24, 253), 17);
     }
 
+    #[cfg(feature = "classical")]
     #[test]
     fn every_level_of_a_zero_tree_is_one_hash() {
         let poseidon = Poseidon::new();
@@ -131,6 +136,7 @@ mod tests {
         assert_eq!(node, tree.root());
     }
 
+    #[cfg(feature = "classical")]
     #[test]
     fn packed_position_splits_index_into_leaf_and_bit() {
         let poseidon = Poseidon::new();

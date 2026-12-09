@@ -1,13 +1,21 @@
 //! Wire-size report for the Longfellow stack.
 //!
-//! The two `build_measure_longfellow_*.sh` scripts compile and run the C++
-//! measurement programs; this driver runs them, reads their JSON and fits the
-//! proof size against the packed Merkle depth.
+//! Under `pq`, runs the post-quantum credential (`pq_credential*_test`) and
+//! revocation (`pq_revocation*_test`) benchmarks for the selected signature
+//! scheme, reads their `proof_bytes` counters directly, and fits proof size
+//! against the packed SHAKE256 Merkle depth.
+//!
+//! Without `pq`, runs the classical `build_measure_longfellow_*.sh` C++
+//! measurement programs.
 
+#[cfg(not(feature = "pq"))]
 use std::path::Path;
+#[cfg(not(feature = "pq"))]
 use std::process::Command;
 
-use anyhow::{bail, Context, Result};
+#[cfg(not(feature = "pq"))]
+use anyhow::Context;
+use anyhow::{bail, Result};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,27 +24,27 @@ use bench_core::cli::Out;
 use bench_core::report;
 use standard::paths;
 
-/// Which measure targets the scripts build (`LONGFELLOW_HASH`).
+/// Which measure targets the classical scripts build (`LONGFELLOW_HASH`).
 #[cfg(not(feature = "pq"))]
 const LONGFELLOW_HASH: &str = "sha256";
-/// Which measure targets the scripts build (`LONGFELLOW_HASH`).
-#[cfg(feature = "pq")]
-const LONGFELLOW_HASH: &str = "shake256";
 
 /// Packed depth for a population of 2^29 at 253 bits per leaf.
 const DEPTH_AT_2_29: f64 = 22.0;
 
+#[cfg(feature = "pq")]
+const BITS_PER_LEAF: u32 = 253;
+
 #[derive(Parser)]
 #[command(about = "Communication-cost report for the Longfellow stack")]
 struct Args {
-    /// Revocation population scales as log2, passed through to the measure script.
+    /// Revocation population scales as log2.
     #[arg(long, env = if std::env::var_os("REVOC_LOG2_LIST").is_some() { "REVOC_LOG2_LIST" } else { "REVOC_LOG2" }, value_delimiter = ',', default_values_t = [12u32, 16, 20, 24])]
     revoc_log2: Vec<u32>,
     #[command(flatten)]
     out: Out,
 }
 
-/// What `measure_longfellow_prove_verify_proof_size` reports.
+/// Base CFT-only credential proof wire size report.
 #[derive(Deserialize, Serialize)]
 struct CftOnly {
     circuit: Value,
@@ -59,7 +67,7 @@ struct ScaleRow {
     rest: Value,
 }
 
-/// What `measure_longfellow_prove_verify_revocation_proof_size` reports.
+/// CFT + packed status-list revocation proof wire size report.
 #[derive(Deserialize, Serialize)]
 struct Revocation {
     circuit: Value,
@@ -135,7 +143,9 @@ fn fit_vs_depth(rows: &[ScaleRow]) -> Option<DepthFit> {
         let err = row.serialized_proof_bytes - (a * row.merkle_depth + b);
         ss_res += err * err;
         ss_tot += (row.serialized_proof_bytes - mean_y).powi(2);
-        max_abs_rel = max_abs_rel.max(err.abs() / row.serialized_proof_bytes);
+        if row.serialized_proof_bytes > 0.0 {
+            max_abs_rel = max_abs_rel.max(err.abs() / row.serialized_proof_bytes);
+        }
     }
 
     Some(DepthFit {
@@ -164,7 +174,8 @@ fn round_to(value: f64, decimals: i32) -> f64 {
     (value * scale).round() / scale
 }
 
-/// Runs one measure script and reads the JSON it writes.
+#[cfg(not(feature = "pq"))]
+/// Runs one classical measure script and reads the JSON it writes.
 fn run_measure<T: for<'de> Deserialize<'de>>(
     script: &str,
     json_out: &Path,
@@ -192,31 +203,173 @@ fn run_measure<T: for<'de> Deserialize<'de>>(
     serde_json::from_str(&text).with_context(|| format!("parse {}", json_out.display()))
 }
 
+#[cfg(feature = "pq")]
+fn packed_merkle_depth(revoc_log2: u32) -> u32 {
+    (1u64 << revoc_log2)
+        .div_ceil(u64::from(BITS_PER_LEAF))
+        .next_power_of_two()
+        .trailing_zeros()
+}
+
+#[cfg(feature = "pq")]
+fn measure_pq(revoc_log2: &[u32]) -> Result<(CftOnly, Revocation)> {
+    use pqc::lwe::Ciphertext;
+    use pqc::shake::DIGEST_BYTES;
+    use pqc::sig::{PqSig, Selected};
+    use serde_json::json;
+    use standard::gbench;
+    use standard::pq_credential;
+    use standard::runner::{self, Gbench};
+
+    let cft_bin = runner::resolve_bin(
+        None,
+        pq_credential::CFT.bin_env,
+        pq_credential::CFT.test_name,
+    )?;
+    let gb_cft = Gbench::new(cft_bin, pq_credential::CFT.default_filter, 1, "0.01s", Some(1))?;
+    let (cft_rows, _) = gb_cft.measured()?;
+    let cft_proof_bytes = cft_rows
+        .iter()
+        .find(|r| !r.is_aggregate())
+        .and_then(|r| r.number("proof_bytes"))
+        .filter(|v| v.is_finite())
+        .map(|v| v.round() as u64);
+    let Some(cft_proof_bytes) = cft_proof_bytes else {
+        bail!("missing proof_bytes counter from {}", pq_credential::CFT.test_name);
+    };
+
+    // Public wire sizes per presentation:
+    //   CFT tag = Module-LWE ciphertext + binding H (SHAKE256 digest)
+    //   Request/context = now (8) + max_birth (8) + rid (32) + verifier (32)
+    //   Issuer PK = Selected::PK_LEN
+    let cft_bytes = (Ciphertext::BYTES + DIGEST_BYTES) as u64;
+    let request_bytes = 8u64 + 8 + 32 + 32;
+    let issuer_pk_bytes = Selected::PK_LEN as u64;
+    let public_inputs_bytes = cft_bytes + request_bytes + issuer_pk_bytes;
+
+    let cft_only = CftOnly {
+        circuit: json!({
+            "signature": pq_credential::SCHEME_NAME,
+            "hash": standard::HASH,
+            "digestBytes": DIGEST_BYTES,
+            "cftEncryption": "Module-LWE",
+        }),
+        proof: json!({
+            "serializedProofBytes": cft_proof_bytes,
+            "serializedProofKB": round_to(cft_proof_bytes as f64 / 1024.0, 2),
+        }),
+        public_inputs: json!({
+            "totalBytes": public_inputs_bytes,
+            "cftCiphertextBytes": Ciphertext::BYTES,
+            "cftBindingBytes": DIGEST_BYTES,
+            "cftTotalBytes": cft_bytes,
+            "issuerPublicKeyBytes": issuer_pk_bytes,
+            "requestContextBytes": request_bytes,
+        }),
+        show_message_if_proof_plus_all_public: json!({
+            "bytes": cft_proof_bytes + public_inputs_bytes,
+            "KB": round_to((cft_proof_bytes + public_inputs_bytes) as f64 / 1024.0, 2),
+        }),
+        show_message_if_proof_plus_cft_only_cached_keys: json!({
+            "bytes": cft_proof_bytes + cft_bytes,
+            "KB": round_to((cft_proof_bytes + cft_bytes) as f64 / 1024.0, 2),
+        }),
+    };
+
+    let revoc_bin = runner::resolve_bin(
+        None,
+        &["LONGFELLOW_REVOC_BENCH_BIN"],
+        pq_credential::REVOC_TEST_NAME,
+    )?;
+    let filter = format!(
+        "{}/({})$",
+        pq_credential::REVOC_FILTER_PREFIX,
+        revoc_log2
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join("|")
+    );
+    let gb_revoc = Gbench::new(revoc_bin, &filter, 1, "0.01s", Some(1))?;
+    let (revoc_rows, _) = gb_revoc.measured()?;
+
+    let revoc_public_inputs_bytes = public_inputs_bytes + DIGEST_BYTES as u64;
+    let mut by_scale = Vec::new();
+    for row in &revoc_rows {
+        if row.is_aggregate() {
+            continue;
+        }
+        let name = gbench::base_name(row.name());
+        let Some(log2) = name.rsplit_once('/').and_then(|(_, s)| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(proof_bytes) = row.number("proof_bytes").filter(|v| v.is_finite()) else {
+            continue;
+        };
+        let proof_u64 = proof_bytes.round() as u64;
+        let depth = packed_merkle_depth(log2);
+        by_scale.push(ScaleRow {
+            merkle_depth: f64::from(depth),
+            serialized_proof_bytes: proof_u64 as f64,
+            rest: json!({
+                "revocLog2": log2,
+                "population": 1u64 << log2,
+                "serializedProofKB": round_to(proof_u64 as f64 / 1024.0, 2),
+                "showMessageIfProofPlusAllPublicBytes": proof_u64 + revoc_public_inputs_bytes,
+                "showMessageIfProofPlusCftOnlyCachedKeysBytes": proof_u64 + cft_bytes,
+            }),
+        });
+    }
+    if by_scale.is_empty() {
+        bail!("missing proof_bytes rows from {}", pq_credential::REVOC_TEST_NAME);
+    }
+
+    let revocation = Revocation {
+        circuit: json!({
+            "signature": pq_credential::SCHEME_NAME,
+            "hash": standard::HASH,
+            "digestBytes": DIGEST_BYTES,
+            "bitsPerLeaf": BITS_PER_LEAF,
+            "cftEncryption": "Module-LWE",
+        }),
+        cft_bytes: json!(cft_bytes),
+        public_inputs_bytes: json!(revoc_public_inputs_bytes),
+        by_scale,
+    };
+
+    Ok((cft_only, revocation))
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let out_dir = args.out.dir(paths::STACK, "communication_size");
     std::fs::create_dir_all(&out_dir)?;
 
-    let scales = args
-        .revoc_log2
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
+    #[cfg(feature = "pq")]
+    let (cft_only, revocation) = measure_pq(&args.revoc_log2)?;
 
-    let cft_json = out_dir.join("cft_only.json");
-    let revoc_json = out_dir.join("revocation.json");
-
-    let cft_only: CftOnly = run_measure(
-        "build_measure_longfellow_prove_verify_proof_size.sh",
-        &cft_json,
-        &scales,
-    )?;
-    let revocation: Revocation = run_measure(
-        "build_measure_longfellow_prove_verify_revocation_proof_size.sh",
-        &revoc_json,
-        &scales,
-    )?;
+    #[cfg(not(feature = "pq"))]
+    let (cft_only, revocation) = {
+        let scales = args
+            .revoc_log2
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let cft_json = out_dir.join("cft_only.json");
+        let revoc_json = out_dir.join("revocation.json");
+        let cft_only: CftOnly = run_measure(
+            "build_measure_longfellow_prove_verify_proof_size.sh",
+            &cft_json,
+            &scales,
+        )?;
+        let revocation: Revocation = run_measure(
+            "build_measure_longfellow_prove_verify_revocation_proof_size.sh",
+            &revoc_json,
+            &scales,
+        )?;
+        (cft_only, revocation)
+    };
 
     let report = Report {
         meta: Meta { kind: "longfellow" },

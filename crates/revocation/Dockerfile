@@ -5,7 +5,7 @@
 #     -v "$(pwd)/results/revocation/local:/out" revocation-bench-rs \
 #     bash -c './target/release/revocation_run_experiments --out /out'
 #
-FROM rust:1-bookworm
+FROM rust:1-trixie
 
 WORKDIR /bench
 
@@ -13,7 +13,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
 
 # CARGO_FEATURES: empty for the default post-quantum (pq) build;
-# --build-arg CARGO_FEATURES=--no-default-features builds the classical one.
+# --build-arg CARGO_FEATURES="--no-default-features --features classical" builds the classical one.
 ARG CARGO_FEATURES=""
 RUN cargo build --release --locked -p revocation $CARGO_FEATURES \
  && cargo test --release --locked -p revocation $CARGO_FEATURES \

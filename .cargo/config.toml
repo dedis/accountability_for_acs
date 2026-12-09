@@ -1,5 +1,5 @@
 [alias]
 # Classical build: every benchmark except the post-quantum ones (`pq` feature).
-build-classical = "build --release --no-default-features --workspace"
+build-classical = "build --release --no-default-features --features revocation/classical,zk-friendly/classical --workspace"
 # Post-quantum builds with another signature: tools/build.py --algorithm
 # --nist-level.

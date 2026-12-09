@@ -22,6 +22,9 @@ use standard::gbench::{self, Row};
 use standard::paths;
 use standard::runner::{self, Gbench};
 
+#[cfg(feature = "pq")]
+const TEST_NAME: &str = standard::pq_credential::ATTR_TEST_NAME;
+#[cfg(not(feature = "pq"))]
 const TEST_NAME: &str = standard::ec_bench!("attr_commitment_experiment");
 
 #[derive(Parser)]
@@ -327,6 +330,12 @@ fn main() -> Result<()> {
     });
 
     if !common.compact {
+        #[cfg(feature = "pq")]
+        println!(
+            "Backend: Longfellow (PQ Fq^12 + {}) - {TEST_NAME}",
+            standard::HASH
+        );
+        #[cfg(not(feature = "pq"))]
         println!(
             "Backend: Longfellow (P-256 + {}) - {TEST_NAME}",
             standard::HASH

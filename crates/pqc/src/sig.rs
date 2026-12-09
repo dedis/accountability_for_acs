@@ -38,6 +38,8 @@ pub trait PqSig {
     const NAME: &'static str;
     /// NIST security category.
     const CATEGORY: u8;
+    /// Public key size in bytes.
+    const PK_LEN: usize;
     /// Signature size in bytes.
     const SIG_LEN: usize;
 
@@ -63,6 +65,7 @@ macro_rules! pq_sig {
         impl PqSig for $wrapper<$module::KG> {
             const NAME: &'static str = $name;
             const CATEGORY: u8 = $category;
+            const PK_LEN: usize = $module::PK_LEN;
             const SIG_LEN: usize = $module::SIG_LEN;
 
             type PublicKey = $module::PublicKey;

@@ -1,11 +1,19 @@
-//! Longfellow: age-check presentation without a CFT — 5 disclosed attributes
-//! (indices 4, 5, 6, 14, 15) and no ElGamal `c1..c4` relations.
+//! Longfellow: age-check presentation without a CFT.
+//! Under `pq`, uses ML-DSA or SLH-DSA and SHAKE256.
+//! Without `pq`, uses classical P-256 ECDSA and SHA-256.
 
 use anyhow::Result;
 use clap::Parser;
 use standard::cli::Common;
 use standard::driver::{self, Bench};
 
+#[cfg(feature = "pq")]
+const BENCH: Bench = Bench {
+    variant: "prove_verify_no_cft",
+    ..standard::pq_credential::NO_CFT
+};
+
+#[cfg(not(feature = "pq"))]
 const BENCH: Bench = Bench {
     backend: "Longfellow - prove_verify_no_cft (32 attrs, flat hash, 5 used; no CFT)",
     variant: "prove_verify_no_cft",

@@ -1,8 +1,10 @@
 # standard (Longfellow)
 
-Google Benchmark timings for the age-check presentation (P-256 + SHA-256). The
-C++ benchmark binaries come from the vendored `third_party/longfellow-zk`;
-this crate drives them and turns their JSON report into summaries.
+Google Benchmark timings for the age-check presentation. Under the default `pq`
+feature, every benchmark proves full post-quantum circuits (SHAKE256, ML-DSA or
+SLH-DSA selected by Cargo features, Module-LWE CFT, 192/256-bit Ligero
+soundness). With `--no-default-features --features classical`, the crate runs
+the classical ECDSA P-256 + SHA-256 Longfellow targets.
 
 ## Setup
 
@@ -12,30 +14,27 @@ cmake -S third_party/longfellow-zk/lib -B .work/standard/longfellow-build \
 cmake --build .work/standard/longfellow-build -j 8 --target \
   prove_verify_test prove_verify_no_cft_test \
   attr_commitment_experiment_test prove_verify_revocation_test \
-  prove_verify_pq_test prove_verify_no_cft_pq_test \
-  attr_commitment_experiment_pq_test prove_verify_revocation_pq_test \
   ml_dsa_65_zk_test ml_dsa_87_zk_test slh_dsa_zk_test slh_dsa_zk_5_test \
-  pq_credential_test pq_credential_5_test
+  pq_credential_test pq_credential_5_test \
+  pq_revocation_test pq_revocation_5_test \
+  pq_attr_commitment_test pq_attr_commitment_5_test
 cargo build --release -p standard
 ```
 
-`slh_dsa_zk_test` proves the level-3 sets (192s, 192f) and `slh_dsa_zk_5_test`
-the level-5 sets (256s, 256f), built with 64-byte SHAKE256 digests.
+`slh_dsa_zk_test`, `pq_credential_test`, `pq_revocation_test`, and
+`pq_attr_commitment_test` target NIST Category 3 (>= 192-bit soundness, 48-byte
+SHAKE256 digests). Their `*_5_test` counterparts target NIST Category 5 (>= 256-bit
+soundness, 64-byte SHAKE256 digests).
 
-The `pq` feature (on by default) runs the `*_pq_test` binaries, which use
-SHAKE256 (48-byte output) in place of SHA-256 inside the circuits and for the
-native witnesses (`third_party/longfellow-zk/lib/circuits/tests/ec/shake256_hash.h`,
-compile definition `PROOFS_EC_SHAKE256`), and adds `standard_signature`. These
-binaries and the signature benchmarks also use SHAKE256 in the proof system: Merkle
-commitments, Fiat-Shamir transcript, circuit ID, and a SHAKE256 PRF in place of
-AES-256 (`third_party/longfellow-zk/lib/util/crypto.h`, compile definition
-`PROOFS_SHAKE256`). Each
-benchmark binary also contains a test that the proof verifies and fails after a
-change to a public input: run it without arguments. Without `pq`, only the
-classical `*_test` targets are needed:
+The `pq` feature (on by default) routes all presentation, revocation,
+merkle-vs-flat, communication-size, and signature benchmarks to the full-PQ
+Longfellow targets (`PROOFS_SHAKE256` Merkle commitments, Fiat-Shamir
+transcript, circuit ID, and SHAKE256 PRF; ML-DSA-65/87 or SLH-DSA-SHAKE-192s/f
+or 256s/f; Module-LWE CFT). Without `pq`, only the classical `*_test` targets
+are needed:
 
 ```bash
-cargo build --release -p standard --no-default-features
+cargo build --release -p standard --no-default-features --features classical
 ```
 
 On macOS: `brew install googletest google-benchmark zstd`. On Debian/Ubuntu:

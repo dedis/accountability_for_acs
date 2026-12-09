@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "circuits/tests/pq/credential/age.h"
+#include "circuits/tests/pq/credential/revocation.h"
 #include "circuits/tests/pq/credential/sponge.h"
 #include "circuits/tests/pq/credential/statement.h"
 #include "circuits/tests/sha3/sha3_reference.h"
@@ -122,6 +123,14 @@ struct Credential {
     for (size_t i = 0; i < 8; ++i) attr[slot][31 - i] = uint8_t(x >> (8 * i));
   }
 
+  void put_revoc_index(uint32_t idx) {
+    check(idx < (uint32_t(1) << kRevocIdxBits), "revocation index range");
+    attr[kSlotRevoc].fill(0);
+    for (size_t i = 0; i < 3; ++i) {
+      attr[kSlotRevoc][31 - i] = uint8_t(idx >> (8 * i));
+    }
+  }
+
   std::vector<uint8_t> leaf(size_t i) const {
     std::vector<uint8_t> in(64, 0);
     in[31] = static_cast<uint8_t>(i);
@@ -140,11 +149,13 @@ struct Credential {
   }
 };
 
-// The credential in the sponge: the digest D, and the timestamp bits
-// (birth, valid from, valid until; LSB first) for the age part.
+// The credential in the sponge: the digest D, the timestamp bits
+// (birth, valid from, valid until; LSB first) for the age part, and
+// (when revocation is active) the 24-bit revocation index (LSB first).
 struct CredentialRefs {
   Bytes digest;
   std::array<std::vector<Bit>, 3> ts;
+  Bytes revoc_idx;
 };
 
 // Hashes the used leaves of C (zeros for the verifier) and D. ID: the 64
@@ -155,8 +166,10 @@ struct CredentialRefs {
 template <class Field>
 CredentialRefs hash_credential(Sponge<Field>& sp, const Credential& c,
                                const Bytes& id, bool cft,
-                               bool id_values_from_credential = false) {
+                               bool id_values_from_credential = false,
+                               bool with_revoc = false) {
   check(id.size() == 8 * kIdBytes, "ID length");
+  if (with_revoc) check(cft, "revocation uses slot 14 and requires CFT");
   CredentialRefs r;
   const size_t sid = id_slot(cft);
   const size_t ts_slot[3] = {kSlotBirth, kSlotValidFrom, kSlotValidUntil};
@@ -165,7 +178,8 @@ CredentialRefs hash_credential(Sponge<Field>& sp, const Credential& c,
   for (size_t i = 0; i < kAttrs; ++i) {
     size_t ts = 3;
     for (size_t k = 0; k < 3; ++k) ts = ts_slot[k] == i ? k : ts;
-    if (ts == 3 && i != sid && i != sid + 1) {
+    const bool is_revoc = with_revoc && i == kSlotRevoc;
+    if (ts == 3 && !is_revoc && i != sid && i != sid + 1) {
       const auto l = c.leaf(i);
       const Bytes v = free_bytes(l.data(), l.size());
       leaves.insert(leaves.end(), v.begin(), v.end());
@@ -174,7 +188,17 @@ CredentialRefs hash_credential(Sponge<Field>& sp, const Credential& c,
     uint8_t name[32] = {};
     name[31] = static_cast<uint8_t>(i);
     Bytes attr;
-    if (ts == 3) {
+    if (is_revoc) {
+      attr = const_bytes(c.attr[i].data(), kAttrBytes);
+      for (size_t t = 0; t < kRevocIdxBits; ++t) {
+        Bit& b = attr[8 * (kAttrBytes - 1 - t / 8) + t % 8];
+        b = Bit::free(b.value);
+      }
+      for (size_t t = kRevocIdxBits; t < 8 * kAttrBytes; ++t) {
+        Bit& b = attr[8 * (kAttrBytes - 1 - t / 8) + t % 8];
+        check(!b.value, "revocation index above 24 bits");
+      }
+    } else if (ts == 3) {
       attr = slice(id, i == sid ? 0 : kAttrBytes, kAttrBytes);
       if (id_values_from_credential) {
         for (size_t k = 0; k < attr.size(); ++k) {
@@ -200,6 +224,11 @@ CredentialRefs hash_credential(Sponge<Field>& sp, const Credential& c,
     if (ts < 3) {
       for (size_t t = 0; t < kTsBits; ++t) {
         r.ts[ts].push_back(in[8 * (32 + kAttrBytes - 1 - t / 8) + t % 8]);
+      }
+    } else if (is_revoc) {
+      r.revoc_idx.reserve(kRevocIdxBits);
+      for (size_t t = 0; t < kRevocIdxBits; ++t) {
+        r.revoc_idx.push_back(in[8 * (32 + kAttrBytes - 1 - t / 8) + t % 8]);
       }
     }
     leaves.insert(leaves.end(), leaf.begin(), leaf.end());

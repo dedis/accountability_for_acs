@@ -226,7 +226,7 @@ fn run_parties(spdz_path: &Path, full_name: &str, inputs: &[String]) -> Result<P
 }
 
 /// How often [`run_parties`] checks whether the parties have exited.
-const POLL: Duration = Duration::from_millis(10);
+const POLL: Duration = Duration::from_millis(1);
 
 /// Kills and waits for every child. Errors are ignored: a child that has
 /// already exited cannot be killed, and the caller reports the failure that

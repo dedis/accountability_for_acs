@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(all(unix, feature = "classical"))]
 
 #[cfg(not(feature = "pq"))]
 use std::fs;
@@ -6,7 +6,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
-/// The post-quantum build: every benchmark stops before any tool runs.
+/// When both `classical` and `pq` are enabled (e.g. `--all-features`), every
+/// Circom/Groth16 benchmark stops before any tool runs.
 #[cfg(feature = "pq")]
 #[test]
 fn benchmarks_need_the_classical_build() {

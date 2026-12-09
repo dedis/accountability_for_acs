@@ -1,7 +1,7 @@
 //! Protocol sanity check. Classical build: the curve matches circom's `Base8`
 //! and both revocation strategies open a small batch. Post-quantum build:
-//! direct decryption opens a small Module-LWE batch, before and after a share
-//! refresh.
+//! both direct-decrypt and link-decrypt open small Module-LWE batches, before
+//! and after a share refresh.
 
 use anyhow::Result;
 use revocation::experiment::{Context, C4_NAME};
@@ -39,14 +39,33 @@ fn check(ctx: &mut Context) -> Result<()> {
 
 #[cfg(feature = "pq")]
 fn check(ctx: &mut Context) -> Result<()> {
+    use anyhow::bail;
     use revocation::lwe_cft::{self, Selected};
 
-    // A ciphertext opens once (lwe_cft::OpeningLog): the second batch is
+    // A ciphertext opens once (lwe_cft::OpeningLog): the refreshed batch is
     // made before the refresh and opened after it.
-    let batch = lwe_cft::build_batch::<Selected, _>(&ctx.authorities.pk, 20, 0.1, &mut ctx.rng)?;
+    let direct_batch =
+        lwe_cft::build_batch::<Selected, _>(&ctx.authorities.pk, 20, 0.1, &mut ctx.rng)?;
+    let link_batch =
+        lwe_cft::build_batch::<Selected, _>(&ctx.authorities.pk, 20, 0.3, &mut ctx.rng)?;
     let old = lwe_cft::build_batch::<Selected, _>(&ctx.authorities.pk, 20, 0.1, &mut ctx.rng)?;
-    lwe_cft::bench_direct_decrypt(&batch, &mut ctx.authorities)?;
+
+    lwe_cft::bench_direct_decrypt(&direct_batch, &mut ctx.authorities)?;
     println!("ok n=20 direct-decrypt");
+
+    let linked = lwe_cft::bench_link_decrypt(&link_batch, &mut ctx.authorities)?;
+    if linked.n_after_filter != link_batch.n_recurring {
+        bail!(
+            "link-decrypt kept {} entries, expected {}",
+            linked.n_after_filter,
+            link_batch.n_recurring
+        );
+    }
+    println!(
+        "ok n=20 link-decrypt (kept {} of 20)",
+        linked.n_after_filter
+    );
+
     ctx.authorities.refresh(&mut ctx.rng);
     lwe_cft::bench_direct_decrypt(&old, &mut ctx.authorities)?;
     println!("ok n=20 direct-decrypt after a share refresh, of CFTs made before it");

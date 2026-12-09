@@ -173,9 +173,14 @@ def revocation_native(dest: Path, features: list[str], classical: bool) -> dict[
 
     if os.environ.get("MP_SPDZ_PATH") and not classical:
         with open(logs / "revocation_local_lwe_mpc.log", "w") as log:
-            codes["revocation/local:mpc"] = run(
+            codes["revocation/local:mpc_direct"] = run(
                 [str(ROOT / "target/release/revocation_lwe_mpc")],
                 env={**os.environ, "RESULTS_CSV": str(dest / "mpc_lwe_decrypt.csv")},
+                stdout=log, stderr=subprocess.STDOUT) == 0
+        with open(logs / "revocation_local_lwe_link_mpc.log", "w") as log:
+            codes["revocation/local:mpc_link"] = run(
+                [str(ROOT / "target/release/revocation_lwe_link_mpc")],
+                env={**os.environ, "RESULTS_CSV": str(dest / "mpc_lwe_link_decrypt.csv")},
                 stdout=log, stderr=subprocess.STDOUT) == 0
     elif os.environ.get("MP_SPDZ_PATH"):
         with tempfile.TemporaryDirectory(dir=WORK) as sweep:
@@ -234,7 +239,7 @@ def main() -> None:
         sys.exit("--algorithm and --nist-level apply to the pq build only")
     chosen = build.features(args.algorithm, args.nist_level)
     if args.classical:
-        features = ["--no-default-features"]
+        features = ["--no-default-features", "--features", "classical"]
     else:
         features = ["--features", ",".join(chosen)]
     suffix = "" if args.classical else "-pq"

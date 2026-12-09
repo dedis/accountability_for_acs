@@ -289,7 +289,7 @@ class MlDsaCredential {
   static constexpr size_t kN = ml_dsa::N;
   static constexpr size_t kPolys = Params::K * Params::L;
   static constexpr size_t kPkBytes = 32 + 320 * Params::K;
-  enum Part : uint32_t { kSponge, kVerify, kRej, kAge, kLwe };
+  enum Part : uint32_t { kSponge, kVerify, kRej, kAge, kLwe, kRevocLeaf, kRevocMux };
 
  public:
   // The public inputs of one presentation.
@@ -303,6 +303,8 @@ class MlDsaCredential {
     std::array<uint8_t, 32> rid{}, verifier{};
     LweCiphertext<LP> ct{};
     HashBytes h{};
+    // With revocation (revoc_depth > 0): public packed status-list root.
+    HashBytes revoc_root{};
   };
 
   // The holder's private inputs.
@@ -316,6 +318,7 @@ class MlDsaCredential {
     std::vector<uint8_t> user_sig;
     std::array<uint8_t, 32> r2{};   // with CFT
     LweRandomness<LP> rnd{};        // with CFT
+    RevocWitness revoc{};           // with revocation (revoc_depth > 0)
     // Tests only, the witnesses of cheating provers; the verifier must
     // reject their proofs. An LWE witness message in place of ID || R2 from
     // the sponge; ID attribute values from the credential, not from the
@@ -324,7 +327,9 @@ class MlDsaCredential {
     bool id_values_from_credential = false;
   };
 
-  explicit MlDsaCredential(const LwePublic<LP>& lwe) : lwe_(lwe) {
+  explicit MlDsaCredential(const LwePublic<LP>& lwe, size_t revoc_depth = 0)
+      : lwe_(lwe), revoc_depth_(revoc_depth) {
+    if (revoc_depth_ > 0) check(kCft, "revocation requires CFT");
     verify_ = make_verify();
     rej_ = make_rej();
     age_ = make_age();
@@ -339,6 +344,12 @@ class MlDsaCredential {
     if (kCft) {
       lwec_ = make_lwe();
       parts.push_back(lwec_.get());
+    }
+    if (revoc_depth_ > 0) {
+      revoc_leaf_ = make_revoc_leaf();
+      revoc_mux_ = make_revoc_mux(revoc_depth_);
+      parts.push_back(revoc_leaf_.get());
+      parts.push_back(revoc_mux_.get());
     }
     // Every wire value lies in Fq, so the full wires of the stored layers
     // take 4 bytes (PackedLayer): no checkpointing.
@@ -373,6 +384,14 @@ class MlDsaCredential {
       w.push_back(std::make_unique<PackedLayer<Field>>(1, lwec_->ninputs, f_));
       const auto m = sec.lwe_message_override.value_or(lwe_message(b));
       fill_lwe(*w.back(), f_, show.ct, &m, &sec.rnd);
+    }
+    if (revoc_depth_ > 0) {
+      w.push_back(
+          std::make_unique<PackedLayer<Field>>(1, revoc_leaf_->ninputs, f_));
+      fill_revoc_leaf(*w.back(), sec.revoc, false);
+      w.push_back(std::make_unique<PackedLayer<Field>>(
+          revoc_depth_, revoc_mux_->ninputs, f_));
+      fill_merkle_mux(*w.back(), b.revoc_mux, false);
     }
     std::vector<const PackedLayer<Field>*> wp;
     for (const auto& x : w) wp.push_back(x.get());
@@ -414,6 +433,12 @@ class MlDsaCredential {
       pub.push_back(std::make_unique<PackedLayer<Field>>(1, Lwec::kNPub, f_));
       fill_lwe<Field, LP>(*pub.back(), f_, show.ct, nullptr, nullptr);
     }
+    if (revoc_depth_ > 0) {
+      pub.push_back(std::make_unique<PackedLayer<Field>>(1, 1, f_));
+      pub.back()->set_bit(0, 0, true);
+      pub.push_back(std::make_unique<PackedLayer<Field>>(revoc_depth_, 1, f_));
+      for (size_t d = 0; d < revoc_depth_; ++d) pub.back()->set_bit(0, d, true);
+    }
     std::vector<const PackedLayer<Field>*> pp;
     for (const auto& x : pub) pp.push_back(x.get());
 
@@ -450,6 +475,7 @@ class MlDsaCredential {
     std::vector<Bytes> expand;  // the 840 SHAKE128 bytes per polynomial
     Bytes issuer_mu, user_mu, r2;
     CredentialRefs cred;
+    std::vector<MerkleMuxCopy> revoc_mux;
   };
 
   // The sponge calls and every link. SEC is null for the verifier: the
@@ -480,7 +506,8 @@ class MlDsaCredential {
 
     // The credential and the issuer's mu = SHAKE256(tr || 0 || 0 || D).
     b.cred = hash_credential(sp, sec->cred, b.id, kCft,
-                             sec->id_values_from_credential);
+                             sec->id_values_from_credential,
+                             revoc_depth_ > 0);
     const auto issuer_tr = shake256(show.issuer_pk, 64);
     const uint8_t head[2] = {0, 0};
     const Bytes h = const_bytes(head, 2);
@@ -523,6 +550,11 @@ class MlDsaCredential {
       for (size_t i = 0; i < m.size(); ++i) {
         b.links.bit(Ref{kLwe, 0, uint32_t(Lwec::kMsg + i)}, m[i]);
       }
+    }
+    if (revoc_depth_ > 0) {
+      build_revocation(sp, b.links, f_, kRevocLeaf, kRevocMux, revoc_depth_,
+                       b.cred.revoc_idx, show.revoc_root,
+                       sec == &zero ? nullptr : &sec->revoc, b.revoc_mux);
     }
   }
 
@@ -719,10 +751,32 @@ class MlDsaCredential {
     });
   }
 
+  std::unique_ptr<Circuit<Field>> make_revoc_leaf() const {
+    return compile("revoc_leaf", 1, [](const LC& lc, QuadCircuit<Field>& Q) {
+      Q.private_input();
+      typename RevocLeafCircuit<LC>::Private w;
+      w.input(lc);
+      Q.begin_full_field();
+      RevocLeafCircuit<LC>(lc).assert_valid(w);
+    });
+  }
+
+  std::unique_ptr<Circuit<Field>> make_revoc_mux(size_t nc) const {
+    return compile("revoc_mux", nc, [](const LC& lc, QuadCircuit<Field>& Q) {
+      Q.private_input();
+      typename MerkleMuxCircuit<LC>::Private w;
+      w.input(lc);
+      Q.begin_full_field();
+      MerkleMuxCircuit<LC>(lc).assert_swap(w);
+    });
+  }
+
   const Field f_{ml_dsa::Fq(), 7};
   const MlDsaRs<Field> rs_{ml_dsa::Fq()};
   const LwePublic<LP> lwe_;
-  std::unique_ptr<Circuit<Field>> sponge_, verify_, rej_, age_, lwec_;
+  const size_t revoc_depth_;
+  std::unique_ptr<Circuit<Field>> sponge_, verify_, rej_, age_, lwec_,
+      revoc_leaf_, revoc_mux_;
   std::unique_ptr<ZkMultiLayout<Field>> lay_;
   SecureRandomEngine rng_;
   std::unique_ptr<ZkMultiProof<Field>> proof_;

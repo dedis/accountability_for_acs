@@ -44,7 +44,7 @@ use pqc::sig::PqSig;
 use rand::seq::SliceRandom;
 use rand::{CryptoRng, Rng};
 
-use crate::cft::{par_map, Timing};
+use crate::par::{par_map, Timing};
 
 /// The C4 signature scheme of the build.
 pub type Selected = pqc::sig::Selected;
@@ -201,7 +201,7 @@ pub struct Batch<P: PqSig> {
 }
 
 /// Builds `n` CFTs, of which `recurring_pct` (at least the PID threshold) share
-/// one identity, as [`crate::cft::build_batch`]. Key generation, signing and
+/// one identity, as classical `cft::build_batch`. Key generation and
 /// encryption run on all available cores. Requires at least two CFTs and a
 /// recurring fraction in `0..=1`.
 pub fn build_batch<P: PqSig, R: Rng + CryptoRng + ?Sized>(
@@ -324,14 +324,90 @@ pub fn bench_direct_decrypt<P: PqSig>(
     })
 }
 
+/// Link then decrypt (Module-LWE): all three authorities compute decryption
+/// shares for all `n` CFTs; the link phase combines shares to count ID
+/// occurrences and filters to CFTs recurring at least `pid_threshold` times;
+/// the decrypt phase admits only those surviving CFTs in `OpeningLog`, checks
+/// each binding `h = SHAKE256(ID || r2)`, and verifies registry membership.
+///
+/// Timing reference for `revocation_lwe_link_mpc` (`mpc/lwe_link_decrypt.mpc`):
+/// in the protocol the shares stay private inside the MPC so non-recurring IDs
+/// are never revealed.
+pub fn bench_link_decrypt<P: PqSig>(
+    batch: &Batch<P>,
+    authorities: &mut Authorities,
+) -> Result<Timing> {
+    let cfts = &batch.cfts;
+    let n = cfts.len();
+    let min_count = batch.pid_threshold;
+    let shares_of = |who: usize| -> Vec<DecryptionShare> {
+        cfts.iter()
+            .map(|c| authorities.decryption_share(who, &c.ct))
+            .collect()
+    };
+
+    let t0 = Instant::now();
+    let ngo_shares = shares_of(NGO);
+    let ngo_link = t0.elapsed();
+
+    let t0 = Instant::now();
+    let judge_shares = shares_of(JUDGE);
+    let judge_link = t0.elapsed();
+
+    let t0 = Instant::now();
+    let mut messages = Vec::with_capacity(n);
+    let mut counts: HashMap<Id, usize> = HashMap::with_capacity(n);
+    for ((cft, judge), ngo) in cfts.iter().zip(judge_shares).zip(ngo_shares) {
+        let police = authorities.decryption_share(POLICE, &cft.ct);
+        let m = lwe::combine(&[police, judge, ngo]);
+        let id: Id = m[..ID_BYTES].try_into().expect("ID_BYTES");
+        *counts.entry(id).or_insert(0) += 1;
+        messages.push(m);
+    }
+    let survivors: Vec<(&Cft, [u8; MSG_BYTES])> = cfts
+        .iter()
+        .zip(messages)
+        .filter(|(_, m)| {
+            let id: &Id = m[..ID_BYTES].try_into().expect("ID_BYTES");
+            counts[id] >= min_count
+        })
+        .collect();
+    let police_link = t0.elapsed();
+    let link = ngo_link + judge_link + police_link;
+
+    let t0 = Instant::now();
+    for (cft, m) in &survivors {
+        ensure!(
+            authorities.log.admit(cft)?,
+            "a ciphertext of the batch was opened before"
+        );
+        authorities.log.check(cft, m)?;
+        if identify::<P>(&batch.registry, m).is_none() {
+            authorities.log.halt();
+            bail!("opened ID is not registered (link-decrypt)");
+        }
+    }
+    let police_dec = t0.elapsed();
+
+    Ok(Timing {
+        n,
+        n_after_filter: survivors.len(),
+        pid_threshold: Some(min_count),
+        ngo: ngo_link,
+        judge: judge_link,
+        police: police_link + police_dec,
+        link,
+        decrypt: police_dec,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rand::rngs::StdRng;
     use rand::SeedableRng;
 
-    /// The batch is small (2 recurring and 2 unique CFTs): SLH-DSA-SHAKE-192s
-    /// and -256s sign in about 1.1 s.
+    /// Small batch (2 recurring and 2 unique CFTs).
     #[test]
     fn direct_decrypt_opens_a_batch() {
         let mut rng = StdRng::seed_from_u64(42);
@@ -342,6 +418,28 @@ mod tests {
         let timing = bench_direct_decrypt(&batch, &mut authorities).unwrap();
         assert_eq!(timing.n_after_filter, 4);
         assert_eq!(timing.link, Duration::ZERO);
+    }
+
+    #[test]
+    fn link_decrypt_filters_to_recurring_cfts() {
+        let mut rng = StdRng::seed_from_u64(47);
+        let mut authorities = Authorities::generate(&mut rng).unwrap();
+        let batch = build_batch::<Selected, _>(&authorities.pk, 10, 0.3, &mut rng).unwrap();
+        assert_eq!(batch.n_recurring, 3);
+        let timing = bench_link_decrypt(&batch, &mut authorities).unwrap();
+        assert_eq!(timing.n_after_filter, batch.n_recurring);
+        assert_eq!(timing.pid_threshold, Some(batch.pid_threshold));
+    }
+
+    #[test]
+    fn link_decrypt_rejects_unregistered_recurring_id() {
+        let mut rng = StdRng::seed_from_u64(48);
+        let mut authorities = Authorities::generate(&mut rng).unwrap();
+        let mut batch = build_batch::<Selected, _>(&authorities.pk, 4, 0.5, &mut rng).unwrap();
+        batch.registry.clear();
+        let error = bench_link_decrypt(&batch, &mut authorities).err().unwrap();
+        assert!(error.to_string().contains("not registered"), "{error}");
+        assert!(authorities.log.admit(&batch.cfts[0]).is_err(), "not halted");
     }
 
     #[test]

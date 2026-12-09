@@ -10,21 +10,7 @@ use babyjub::curve::{base8, fr_to_fq, rand_scalar, Fq, Point, PointAffine};
 use babyjub::eddsa::{SecretKey, Signature};
 use babyjub::poseidon::Poseidon;
 
-pub const NUM_ATTRS: usize = 32;
-
-/// Fixed reference instant the show inputs are built around.
-pub const BASE_NOW_MS: u64 = 1_710_000_000_000;
-
-const MS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
-
-/// 18 Julian years (365.25 days) in milliseconds.
-pub const fn eighteen_years_ms() -> u64 {
-    18 * 36525 * MS_PER_DAY / 100
-}
-
-pub const fn days_ms(days: u64) -> u64 {
-    days * MS_PER_DAY
-}
+pub use crate::{days_ms, eighteen_years_ms, BASE_NOW_MS, NUM_ATTRS};
 
 /// `claimName = poseidon(H(label) mod p)`, `H` from [`crate::hash::utf8_to_field`].
 pub fn claim_name(poseidon: &Poseidon, label: &str) -> Fq {

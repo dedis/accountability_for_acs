@@ -10,9 +10,18 @@ description = "Circom / Groth16 prove-verify benchmarks for the credential prese
 [features]
 default = ["pq"]
 # Post-quantum credential model (src/pq): SHAKE256, the signature chosen at
-# compile time and threshold Module-LWE encryption (crate pqc). The
-# Circom/Groth16 benchmarks cannot prove it and stop with an error.
+# compile time and threshold Module-LWE encryption (crate pqc). Plonky3 STARK
+# proving will target this model later.
 pq = ["dep:pqc"]
+# Classical Circom / Groth16 stack (Baby Jubjub, Poseidon, EdDSA, ElGamal,
+# SHA-256). Enables the five zkfriendly_* benchmark binaries.
+classical = [
+    "dep:ark-bn254",
+    "dep:ark-ec",
+    "dep:ark-ff",
+    "dep:babyjub",
+    "dep:sha2",
+]
 # Issuer and C4 signature under pq: ML-DSA by default, SLH-DSA with this
 # feature.
 slh-dsa = ["pq", "pqc/slh-dsa"]
@@ -23,18 +32,37 @@ level-5 = ["pq", "pqc/level-5"]
 # feature.
 slh-dsa-f = ["slh-dsa", "pqc/slh-dsa-f"]
 
+[[bin]]
+name = "zkfriendly_prove_verify"
+required-features = ["classical"]
+
+[[bin]]
+name = "zkfriendly_prove_verify_no_cft"
+required-features = ["classical"]
+
+[[bin]]
+name = "zkfriendly_prove_verify_revocation"
+required-features = ["classical"]
+
+[[bin]]
+name = "zkfriendly_merkle_vs_flat"
+required-features = ["classical"]
+
+[[bin]]
+name = "zkfriendly_communication_size"
+required-features = ["classical"]
+
 [dependencies]
 anyhow.workspace = true
-ark-bn254.workspace = true
-ark-ec.workspace = true
-ark-ff.workspace = true
-ark-std.workspace = true
-babyjub.workspace = true
+ark-bn254 = { workspace = true, optional = true }
+ark-ec = { workspace = true, optional = true }
+ark-ff = { workspace = true, optional = true }
+babyjub = { workspace = true, optional = true }
 bench-core.workspace = true
 clap.workspace = true
 rand.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
+sha2 = { workspace = true, optional = true }
 pqc = { workspace = true, optional = true }

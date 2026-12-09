@@ -1,11 +1,19 @@
-//! Longfellow: age-check + CFT presentation (flat hash over 32 attributes,
-//! C4 = ECDSA).
+//! Longfellow: age-check + CFT presentation (flat hash over 32 attributes).
+//! Under `pq`, uses ML-DSA or SLH-DSA, SHAKE256, and Module-LWE encryption.
+//! Without `pq`, uses classical P-256 ECDSA, SHA-256, and P-256 ElGamal.
 
 use anyhow::Result;
 use clap::Parser;
 use standard::cli::Common;
 use standard::driver::{self, Bench};
 
+#[cfg(feature = "pq")]
+const BENCH: Bench = Bench {
+    variant: "prove_verify",
+    ..standard::pq_credential::CFT
+};
+
+#[cfg(not(feature = "pq"))]
 const BENCH: Bench = Bench {
     backend: "Longfellow - prove_verify (32 attrs, flat hash, 5 used; C4 = ECDSA)",
     variant: "prove_verify",

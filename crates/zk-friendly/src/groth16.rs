@@ -221,8 +221,8 @@ mod tests {
     use ark_bn254::Fq;
     use ark_ec::PrimeGroup;
     use ark_ff::{Field, UniformRand};
-    use ark_std::rand::rngs::StdRng;
-    use ark_std::rand::SeedableRng;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
 
     /// `snarkjs` writes an Fq2 coordinate as `[c0, c1]` for `c0 + c1·u`. The
     /// canonical BN254 G2 generator pins that convention: if the halves were

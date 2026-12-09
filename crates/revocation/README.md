@@ -3,7 +3,7 @@
 CFT revocation throughput: decrypt every CFT, or link CFTs to pseudonyms and
 decrypt only the recurring ones, plus an MP-SPDZ plaintext-equivalence sweep.
 
-- **Classical build** (`--no-default-features`): the CFT is ElGamal over
+- **Classical build** (`--no-default-features --features classical`): the CFT is ElGamal over
   Baby Jubjub and C4 is EdDSA-Poseidon (`src/cft.rs`, `src/c4.rs`, the
   shared `babyjub` crate), so its tags are the ones the zk-friendly
   `prove_verify.circom` accepts.
@@ -19,26 +19,22 @@ decrypt only the recurring ones, plus an MP-SPDZ plaintext-equivalence sweep.
   message. Every authority verifies the stored proof before an opening; after
   it, the opened `ID || r2` must hash to `h`, else an authority changed its
   decryption share, and the honest authorities stop all openings under the
-  key. Each MPC run opens one CFT, checked before the next, and no
-  ciphertext is opened twice (`OpeningLog`, kept with the key; in a
+  key. No ciphertext is opened twice (`OpeningLog`, kept with the key; in a
   deployment, on each authority's node, on disk). A ciphertext a user shows
   again is opened once; that opening names the ID. This crate has no proof:
-  it checks `h` and
-  that the opened ID is registered. The shares can be
+  it checks `h` and that the opened ID is registered. The shares can be
   refreshed without changing the public key or any stored CFT
-  (`Authorities::refresh`). Each authority computes its decryption share; the
-  MPC adds them and reveals only `ID || r2` (`mpc/lwe_decrypt.mpc`).
-  Link-then-decrypt and the plaintext-equivalence test need ElGamal and stop
-  with an error.
+  (`Authorities::refresh`). Both direct decryption (`mpc/lwe_decrypt.mpc`) and
+  link-then-decrypt (`mpc/lwe_link_decrypt.mpc`, counting pairwise ID matches
+  inside MPC and revealing only recurring CFTs) run natively and in MP-SPDZ.
 
 The signature is chosen at compile time (`pqc::sig`): ML-DSA-65 by default,
 ML-DSA-87 with `level-5`, SLH-DSA-SHAKE-192s with `slh-dsa`,
 SLH-DSA-SHAKE-256s with both, and the fast SLH-DSA variants (192f, 256f) with
 `slh-dsa-f` in place of `slh-dsa` (`tools/build.py --algorithm
 --nist-level` sets them); `level-5` also selects the category-5 Module-LWE
-parameters and 64-byte digests. The s variants sign in about 1.1 s per CFT and
-the f variants in about 0.1 s, so batch building with s is slow at large set
-sizes.
+parameters and 64-byte digests. C4 is private inside the ZK presentation proof,
+so batch building only generates user keys and Module-LWE ciphertexts.
 
 ## Setup
 
@@ -53,9 +49,9 @@ Direct and link decryption batches require at least two CFTs.
 
 ```bash
 cargo run --release --bin revocation_direct_decrypt
-cargo run --release --bin revocation_link_decrypt      # classical build only
-cargo run --release --bin revocation_run_experiments   # both (direct only under pq)
-cargo run --release --bin revocation_regenerate -- direct-decrypt   # rebuild summary/fit from *_runs.csv
+cargo run --release --bin revocation_link_decrypt
+cargo run --release --bin revocation_run_experiments   # direct-decrypt + link-decrypt
+cargo run --release --bin revocation_regenerate -- direct-decrypt   # rebuild summary/fit
 ```
 
 In the post-quantum build, direct decryption times each authority's
@@ -88,7 +84,15 @@ EXPERIMENT_SIZES=100,500 EXPERIMENT_RUNS=2 cargo run --release --bin revocation_
 
 MP-SPDZ is an install, not a download: build `shamir-party.x` in an MP-SPDZ
 checkout (the recorded runs used v0.4.2), create the party certificates with
-`Scripts/setup-ssl.sh 3`, and point `MP_SPDZ_PATH` at it. On macOS:
+`Scripts/setup-ssl.sh 3`, and point `MP_SPDZ_PATH` at it. To enforce post-quantum
+TLS 1.3 (`X25519MLKEM768` + `ml-dsa-65` certificates, OpenSSL >= 3.5), patch the
+MP-SPDZ checkout first:
+
+```bash
+python3 crates/revocation/mpc/patch_pq_tls.py /path/to/mp-spdz
+```
+
+On macOS:
 
 - Homebrew's `gmpxx.h` (GMP 6.3.0) makes clang warn under MP-SPDZ's
   `-Werror`; `CONFIG.mine` with `MY_CFLAGS = -Wno-deprecated-literal-operator`
@@ -98,33 +102,35 @@ checkout (the recorded runs used v0.4.2), create the party certificates with
 
 A run that takes longer than `MP_SPDZ_TIMEOUT_S` seconds (default 3600) is
 stopped. A compiled program is reused only with the source it was compiled
-from. With Shamir among three parties, any two parties can rebuild the
-third's inputs: in the post-quantum opening, its decryption shares, and from
-5 of them (7 at category 5) its key share. The key is then safe against one
-corrupt authority, not two.
+from. With Shamir among three parties, any two parties can rebuild the third's
+inputs: in the post-quantum opening, its decryption shares, and from 5 of them
+(7 at category 5) its key share. The key is then safe against one corrupt
+authority, not two.
 
-Post-quantum decryption (`pq` build): every run builds a batch and computes
-the three authorities' decryption shares. Then, one CFT per MP-SPDZ run, it
-gives the shares to `mpc/lwe_decrypt.mpc` as private inputs through the
-parties' standard input (never the disk; no memory dump) and checks that
-the three parties reveal the same message, that it hashes to the CFT's `h`
-and names a registered ID, before the next CFT opens. As a benchmark, it
-also compares the message with the native decryption, which needs all three
-shares in one process. It appends a
-row to `RESULTS_CSV` (default `.work/revocation/out/mpc/lwe_decrypt.csv`),
-with times and counters summed over the CFTs. Sizes: `CFT_BENCH_NUMS`
-(default `10`); runs per size: `CFT_BENCH_ITERS` (default 1).
+Post-quantum MPC benchmarks (`pq` build):
+- `revocation_lwe_mpc` (`mpc/lwe_decrypt.mpc`): opens one CFT per MPC run,
+  checking every opened message against `h` and registry membership before the
+  next opens (`RESULTS_CSV` default `.work/revocation/out/mpc/lwe_decrypt.csv`).
+- `revocation_lwe_link_mpc` (`mpc/lwe_link_decrypt.mpc`): combines all `N`
+  Module-LWE shares inside MPC, counts pairwise ID matches, and reveals only
+  CFTs occurring at least `tau` times (`RESULTS_CSV` default
+  `.work/revocation/out/mpc/lwe_link_decrypt.csv`).
 
 ```bash
-MP_SPDZ_PATH=/path/to/mp-spdz MP_SPDZ_PORT=15000 CFT_BENCH_NUMS=10,100 \
-  cargo run --release --bin revocation_lwe_mpc
+MP_SPDZ_PATH=/path/to/mp-spdz MP_SPDZ_PORT=15000 \
+  CFT_BENCH_NUMS=10,100 cargo run --release --bin revocation_lwe_mpc
+MP_SPDZ_PATH=/path/to/mp-spdz MP_SPDZ_PORT=15000 \
+  CFT_BENCH_NUMS=10,20 cargo run --release --bin revocation_lwe_link_mpc
+cargo run --release --bin revocation_regenerate -- lwe-decrypt
+cargo run --release --bin revocation_regenerate -- lwe-link-decrypt
 ```
 
 Plaintext-equivalence sweep (classical build):
 
 ```bash
 MP_SPDZ_PATH=/path/to/mp-spdz bash crates/revocation/mpc/run_sweep.sh
-python3 crates/revocation/mpc/summarize.py .work/revocation/mpc-sweep_*/results.csv
+cargo run --release --no-default-features --features classical \
+  --bin revocation_regenerate -- mpc-decrypt --dir .work/revocation/mpc-sweep_*
 ```
 
 | Env | Default | Meaning |
@@ -136,14 +142,11 @@ python3 crates/revocation/mpc/summarize.py .work/revocation/mpc-sweep_*/results.
 | `TAU` | `2` | Predicate threshold |
 | `OUTDIR` | `.work/revocation/mpc-sweep_<timestamp>` | Raw sweep output |
 
-`summarize.py` writes `mpc-decrypt_{runs,summary,fit}.csv` to its second
-argument (default `.work/revocation/out/mpc/`).
-
 | Path | Role |
 |------|------|
-| `src/` | CFTs (ElGamal, Module-LWE under `pq`), C4 binding, the experiment grid, MP-SPDZ driver, statistics, CSV |
+| `src/` | CFTs (ElGamal under `classical`, Module-LWE under `pq`), C4 binding, the experiment grid, MP-SPDZ driver, statistics, CSV |
 | `src/bin/` | The benchmarks and tools |
-| `mpc/` | The MP-SPDZ programs (plaintext-equivalence predicate, Module-LWE decryption), the sweep script and its summarizer |
+| `mpc/` | MP-SPDZ programs (`lwe_decrypt.mpc`, `lwe_link_decrypt.mpc`, `predicate_matrix_partials.mpc`), PQ TLS patch script, sweep script |
 
 ## Docker
 

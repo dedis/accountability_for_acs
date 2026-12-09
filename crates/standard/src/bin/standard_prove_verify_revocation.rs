@@ -13,10 +13,18 @@ use bench_core::report;
 use bench_core::stats::{self, Summary};
 use bench_core::time;
 use standard::cli::Common;
+use standard::gbench;
 use standard::paths;
 use standard::runner::{self, Gbench};
 
+#[cfg(feature = "pq")]
+const TEST_NAME: &str = standard::pq_credential::REVOC_TEST_NAME;
+#[cfg(not(feature = "pq"))]
 const TEST_NAME: &str = standard::ec_bench!("prove_verify_revocation");
+#[cfg(feature = "pq")]
+const FILTER_PREFIX: &str = standard::pq_credential::REVOC_FILTER_PREFIX;
+#[cfg(not(feature = "pq"))]
+const FILTER_PREFIX: &str = "BM_ProveVerifyRevocationCombined_Packed_P256";
 const BITS_PER_LEAF: u32 = 253;
 
 #[derive(Parser)]
@@ -100,7 +108,7 @@ fn main() -> Result<()> {
 
     let filter = args.filter.unwrap_or_else(|| {
         format!(
-            "BM_ProveVerifyRevocationCombined_Packed_P256/({})",
+            "{FILTER_PREFIX}/({})$",
             args.revoc_log2
                 .iter()
                 .map(u32::to_string)
@@ -140,15 +148,20 @@ fn main() -> Result<()> {
         if row.is_aggregate() {
             continue;
         }
-        let name = row.name();
+        let name = gbench::base_name(row.name());
         if name.is_empty() {
             continue;
         }
+        let prove = row.number("prove_ns").filter(|v| v.is_finite());
+        let verify = row.number("verify_ns").filter(|v| v.is_finite());
+        if prove.is_none() && verify.is_none() {
+            continue;
+        }
         let entry = by_name.entry(name.to_string()).or_default();
-        if let Some(prove_ns) = row.number("prove_ns") {
+        if let Some(prove_ns) = prove {
             entry.0.push(prove_ns / 1e6);
         }
-        if let Some(verify_ns) = row.number("verify_ns") {
+        if let Some(verify_ns) = verify {
             entry.1.push(verify_ns / 1e6);
         }
     }

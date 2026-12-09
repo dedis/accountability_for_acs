@@ -5,13 +5,13 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use anyhow::{anyhow, bail, ensure, Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 
-use crate::cft::Timing;
 use crate::csv;
 use crate::env;
+use crate::par::Timing;
 use crate::paths::with_suffix;
 use crate::stats::{self, Sample};
 #[cfg(not(feature = "pq"))]
@@ -76,12 +76,8 @@ pub enum Benchmark {
 }
 
 impl Benchmark {
-    /// The benchmarks of the build: link-then-decrypt needs the ElGamal CFT,
-    /// so the post-quantum build has direct decrypt only.
-    #[cfg(not(feature = "pq"))]
+    /// Both revocation strategies are supported in PQ (Module-LWE) and classical (ElGamal) builds.
     pub const ALL: &[Self] = &[Self::DirectDecrypt, Self::LinkDecrypt];
-    #[cfg(feature = "pq")]
-    pub const ALL: &[Self] = &[Self::DirectDecrypt];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -297,14 +293,20 @@ fn run_scenario(
     #[cfg(feature = "pq")]
     let (timing, pid_threshold, n_recurring) = {
         use crate::lwe_cft;
-        ensure!(benchmark == Benchmark::DirectDecrypt, LINK_NEEDS_ELGAMAL);
         let batch = lwe_cft::build_batch::<lwe_cft::Selected, _>(
             &ctx.authorities.pk,
             set_size,
             recurring_pct,
             &mut ctx.rng,
         )?;
-        let timing = lwe_cft::bench_direct_decrypt(&batch, &mut ctx.authorities)?;
+        let timing = match benchmark {
+            Benchmark::DirectDecrypt => {
+                lwe_cft::bench_direct_decrypt(&batch, &mut ctx.authorities)?
+            }
+            Benchmark::LinkDecrypt => {
+                lwe_cft::bench_link_decrypt(&batch, &mut ctx.authorities)?
+            }
+        };
         (timing, batch.pid_threshold, batch.n_recurring)
     };
 
@@ -326,13 +328,7 @@ fn run_scenario(
 }
 
 /// Runs the whole grid and writes `*_runs.csv`, `*_summary.csv`, `*_fit.csv`.
-/// Why link-then-decrypt stops in the post-quantum build.
-pub const LINK_NEEDS_ELGAMAL: &str = "link-then-decrypt needs the ElGamal CFT, which the \
-     post-quantum build replaces with Module-LWE; build without \
-     the pq feature (cargo build-classical)";
-
 pub fn run(benchmark: Benchmark, ctx: &mut Context, options: &Options) -> Result<Outcome> {
-    ensure!(Benchmark::ALL.contains(&benchmark), LINK_NEEDS_ELGAMAL);
     let prefix = options.results_dir.join(benchmark.as_str());
 
     println!("CFT experiment: {benchmark}");

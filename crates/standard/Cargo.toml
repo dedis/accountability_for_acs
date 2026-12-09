@@ -9,14 +9,15 @@ description = "Longfellow (Google Benchmark) prove-verify benchmarks for the cre
 
 [features]
 default = ["pq"]
-# The signature features are forwarded to pqc, whose signer
-# (pqc::sig::Selected) standard_signature times.
+# Full post-quantum Longfellow circuits (SHAKE256, ML-DSA or SLH-DSA, Module-LWE).
+# Signature features are forwarded to pqc and select the PQ Longfellow benchmark.
 pq = ["dep:pqc"]
-# Signature scheme of standard_signature: ML-DSA by default, SLH-DSA with
-# this feature.
+# Classical ECDSA P-256 + SHA-256 Longfellow benchmarks (no-op marker feature
+# so `--no-default-features --features classical` works uniformly across stacks).
+classical = []
+# Signature scheme: ML-DSA by default, SLH-DSA with this feature.
 slh-dsa = ["pq", "pqc/slh-dsa"]
-# NIST security category of standard_signature: 3 by default, 5 with this
-# feature.
+# NIST security category: 3 by default, 5 with this feature.
 level-5 = ["pq", "pqc/level-5"]
 # SLH-DSA variant: small signatures (s) by default, fast signing (f) with this
 # feature.

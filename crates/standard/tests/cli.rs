@@ -4,6 +4,11 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
+#[cfg(feature = "pq")]
+const REVOC_FILTER_PREFIX: &str = standard::pq_credential::REVOC_FILTER_PREFIX;
+#[cfg(not(feature = "pq"))]
+const REVOC_FILTER_PREFIX: &str = "BM_ProveVerifyRevocationCombined_Packed_P256";
+
 // Exercise the real drivers with a deterministic Google Benchmark report.
 // Each child gets its own environment, working directory and work root.
 #[test]
@@ -28,6 +33,7 @@ printf '%s\n' "$@" > "$ARGS_LOG"
 cat > "$out" <<'JSON'
 {"benchmarks":[
 {"name":"BM_AttrSigCombined_Flat/8/1","prove_ns":1000000,"verify_ns":100000},
+{"name":"BM_Combined_PQRevoc_MLDSA/12","prove_ns":1000000,"verify_ns":100000,"proof_bytes":100000},
 {"name":"BM_ProveVerifyRevocationCombined_Packed_P256/12","prove_ns":1000000,"verify_ns":100000}
 ]}
 JSON
@@ -111,7 +117,7 @@ JSON
             if index == 3 {
                 let scales = ["12", "16|20", "24"][mode];
                 assert!(args.contains(&format!(
-                    "--benchmark_filter=BM_ProveVerifyRevocationCombined_Packed_P256/({scales})"
+                    "--benchmark_filter={REVOC_FILTER_PREFIX}/({scales})$"
                 )));
             } else {
                 // --clean empties the output folder before the run.

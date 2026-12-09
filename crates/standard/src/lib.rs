@@ -22,24 +22,12 @@ pub const HASH: &str = "SHA-256";
 #[cfg(feature = "pq")]
 pub const HASH: &str = "SHAKE256";
 
-/// Path of an EC credential benchmark binary under the Longfellow build tree:
-/// `circuits/tests/ec/<name>_test`, or the SHAKE256 `<name>_pq_test` with the
-/// `pq` feature.
+/// Path of a classical EC credential benchmark binary under the Longfellow build
+/// tree (`circuits/tests/ec/<name>_test`). Used when built without `pq`.
 #[cfg(not(feature = "pq"))]
 #[macro_export]
 macro_rules! ec_bench {
     ($name:literal) => {
         concat!("circuits/tests/ec/", $name, "_test")
-    };
-}
-
-/// Path of an EC credential benchmark binary under the Longfellow build tree:
-/// `circuits/tests/ec/<name>_test`, or the SHAKE256 `<name>_pq_test` with the
-/// `pq` feature.
-#[cfg(feature = "pq")]
-#[macro_export]
-macro_rules! ec_bench {
-    ($name:literal) => {
-        concat!("circuits/tests/ec/", $name, "_pq_test")
     };
 }

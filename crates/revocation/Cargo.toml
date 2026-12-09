@@ -12,6 +12,8 @@ default = ["pq"]
 # Post-quantum CFT (src/lwe_cft.rs): threshold Module-LWE encryption and the
 # signature chosen at compile time (pqc::sig::Selected).
 pq = ["dep:pqc"]
+# Classical CFT (Baby Jubjub ElGamal, EdDSA-Poseidon, PET-MPC).
+classical = ["dep:ark-ec", "dep:ark-ff", "dep:babyjub"]
 # Signature of C4 under pq: ML-DSA by default, SLH-DSA with this feature.
 slh-dsa = ["pq", "pqc/slh-dsa"]
 # NIST security category (signature, digest length and Module-LWE
@@ -23,9 +25,9 @@ slh-dsa-f = ["slh-dsa", "pqc/slh-dsa-f"]
 
 [dependencies]
 anyhow.workspace = true
-ark-ec.workspace = true
-ark-ff.workspace = true
-babyjub.workspace = true
+ark-ec = { workspace = true, optional = true }
+ark-ff = { workspace = true, optional = true }
+babyjub = { workspace = true, optional = true }
 bench-core.workspace = true
 rand.workspace = true
 regex.workspace = true
@@ -36,3 +38,15 @@ zeroize.workspace = true
 [[bin]]
 name = "revocation_lwe_mpc"
 required-features = ["pq"]
+
+[[bin]]
+name = "revocation_lwe_link_mpc"
+required-features = ["pq"]
+
+[[bin]]
+name = "revocation_pet_mpc"
+required-features = ["classical"]
+
+[[bin]]
+name = "revocation_mpc_sweep"
+required-features = ["classical"]

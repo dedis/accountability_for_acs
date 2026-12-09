@@ -14,8 +14,8 @@
 #   $OUTDIR/results.csv   raw rows from pet_mpc
 #   $OUTDIR/run.stdout / run.log
 #
-# After a sweep, convert to plot-ready CSVs (default: .work/revocation/out/mpc):
-#   python3 summarize.py "$OUTDIR/results.csv" [out_dir]
+# After a sweep, convert to plot-ready CSVs:
+#   cargo run --release --no-default-features --features classical --bin revocation_regenerate -- mpc-decrypt --dir "$OUTDIR"
 #
 set -euo pipefail
 
@@ -31,7 +31,7 @@ OUTDIR="${OUTDIR:-$ROOT/.work/revocation/mpc-sweep_$(date +%Y%m%d_%H%M%S)}"
 
 if [[ ! -x "$BENCH" ]]; then
   echo "ERROR: bench binary not found: $BENCH" >&2
-  echo "Build it first: (cd $ROOT && cargo build --release -p revocation)" >&2
+  echo "Build it first: (cd $ROOT && cargo build --release -p revocation --no-default-features --features classical)" >&2
   exit 2
 fi
 
@@ -85,7 +85,7 @@ dur=$(( $(date +%s) - start ))
     echo "Rows:        $rows  (expected ${total})"
   fi
   echo
-  echo "Next: python3 summarize.py \"$CSV\""
+  echo "Next: cargo run --release --no-default-features --features classical --bin revocation_regenerate -- mpc-decrypt --dir \"$OUTDIR\""
 } | tee -a "$LOG"
 
 exit "$rc"

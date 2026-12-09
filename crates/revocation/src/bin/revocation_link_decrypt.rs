@@ -1,5 +1,5 @@
-//! Link CFTs to pseudonyms, keep the recurring ones, decrypt only those.
-//! Needs the ElGamal CFT: the post-quantum build stops with an error.
+//! Link CFTs to recurring identities, then decrypt and verify only those.
+//! Uses Module-LWE under `pq` and ElGamal over Baby Jubjub under `classical`.
 
 use anyhow::Result;
 use bench_core::cli::Out;

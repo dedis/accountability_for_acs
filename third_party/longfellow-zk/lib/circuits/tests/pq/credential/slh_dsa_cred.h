@@ -113,6 +113,8 @@ class SlhDsaCredential {
     std::array<uint8_t, 32> rid{}, verifier{};
     LweCiphertext<LP> ct{};
     HashBytes h{};
+    // With revocation (revoc_depth > 0): public packed status-list root.
+    HashBytes revoc_root{};
   };
 
   struct Secret {
@@ -125,6 +127,7 @@ class SlhDsaCredential {
     std::vector<uint8_t> user_sig;
     std::array<uint8_t, 32> r2{};
     LweRandomness<LP> rnd{};
+    RevocWitness revoc{};           // with revocation (revoc_depth > 0)
     // Tests only, the witnesses of cheating provers; the verifier must
     // reject their proofs. An LWE witness message in place of ID || R2 from
     // the sponge; ID attribute values from the credential, not from the
@@ -133,7 +136,9 @@ class SlhDsaCredential {
     bool id_values_from_credential = false;
   };
 
-  explicit SlhDsaCredential(const LwePublic<LP>& lwe) : lwe_(lwe), rs_(f_) {
+  explicit SlhDsaCredential(const LwePublic<LP>& lwe, size_t revoc_depth = 0)
+      : lwe_(lwe), rs_(f_), revoc_depth_(revoc_depth) {
+    if (revoc_depth_ > 0) check(kCft, "revocation requires CFT");
     Show show;
     show.issuer_pk.assign(P::pk_bytes, 0);
     Built b(f_);
@@ -159,6 +164,27 @@ class SlhDsaCredential {
       AgeCircuit<LC>(lc).assert_valid(u, w);
     });
     std::vector<const Circuit<Field>*> parts{sponge_.get(), age_.get()};
+    if (revoc_depth_ > 0) {
+      revoc_leaf_ = compile<Field, LC>(
+          f_, "revoc_leaf", 1, [](const LC& lc, QuadCircuit<Field>& Q) {
+            Q.private_input();
+            typename RevocLeafCircuit<LC>::Private w;
+            w.input(lc);
+            Q.begin_full_field();
+            RevocLeafCircuit<LC>(lc).assert_valid(w);
+          });
+      revoc_mux_ = compile<Field, LC>(
+          f_, "revoc_mux", revoc_depth_,
+          [](const LC& lc, QuadCircuit<Field>& Q) {
+            Q.private_input();
+            typename MerkleMuxCircuit<LC>::Private w;
+            w.input(lc);
+            Q.begin_full_field();
+            MerkleMuxCircuit<LC>(lc).assert_swap(w);
+          });
+      parts.push_back(revoc_leaf_.get());
+      parts.push_back(revoc_mux_.get());
+    }
     for (size_t k = 0; k < step_parts(); ++k) parts.push_back(&step(k));
     // The layers of these binary-field circuits are almost all bits, which
     // are packed: no checkpointing (it would cost time, not save memory).
@@ -200,7 +226,7 @@ class SlhDsaCredential {
       Timestamps ts = sec.ts;
       ts.now = show.now;
       ts.max_birth = show.max_birth;
-      layers = fill(b, ts, /*public_only=*/false);
+      layers = fill(b, ts, &sec.revoc, /*public_only=*/false);
     }
     const auto w = pointers(layers);
     proof_ = std::make_unique<ZkMultiProof<Field>>(*lay_, kRate, kQueries);
@@ -245,7 +271,7 @@ class SlhDsaCredential {
         Timestamps ts{};
         ts.now = show.now;
         ts.max_birth = show.max_birth;
-        layers = fill(b, ts, /*public_only=*/true);
+        layers = fill(b, ts, nullptr, /*public_only=*/true);
       }
       ZkMultiVerifier<Field, RS> verifier(*lay_, rs_.factory, kRate, kQueries,
                                           f_);
@@ -297,6 +323,7 @@ class SlhDsaCredential {
     // one-block (1) copies, in order; LOCAL[c]: the index of copy C there.
     std::vector<uint32_t> kind[2];
     std::vector<uint32_t> local;
+    std::vector<MerkleMuxCopy> revoc_mux;
     bool native_ok = true;
   };
 
@@ -326,8 +353,14 @@ class SlhDsaCredential {
     const Bytes id =
         sp.shake(kShake256Rate, free_bytes(sec->user_pk.data(), P::pk_bytes),
                  kIdBytes, &pk);
-    const CredentialRefs cred =
-        hash_credential(sp, sec->cred, id, kCft, sec->id_values_from_credential);
+    const CredentialRefs cred = hash_credential(
+        sp, sec->cred, id, kCft, sec->id_values_from_credential,
+        revoc_depth_ > 0);
+    if (revoc_depth_ > 0) {
+      build_revocation(sp, b.links, f_, kStep0, kStep0 + 1, revoc_depth_,
+                       cred.revoc_idx, show.revoc_root,
+                       sec == &zero ? nullptr : &sec->revoc, b.revoc_mux);
+    }
     Bytes msg;
     if (kCft) {
       const auto tag = event_tag(show.now, show.rid, show.verifier);
@@ -461,7 +494,8 @@ class SlhDsaCredential {
   size_t step_parts() const { return parts_of(false) + parts_of(true); }
   // The first part of the general or one-block copies.
   size_t first_part(bool one) const {
-    return kStep0 + (one ? parts_of(false) : 0);
+    const size_t base = kStep0 + (revoc_depth_ > 0 ? 2 : 0);
+    return base + (one ? parts_of(false) : 0);
   }
 
   // The circuit of step part K (counted from kStep0): kStepChunk copies of
@@ -475,9 +509,9 @@ class SlhDsaCredential {
 
   // The inputs of the parts of the main proof (public only for the
   // verifier), in part order.
-  std::vector<std::unique_ptr<PackedLayer<Field>>> fill(const Built& b,
-                                                        const Timestamps& ts,
-                                                        bool public_only) const {
+  std::vector<std::unique_ptr<PackedLayer<Field>>> fill(
+      const Built& b, const Timestamps& ts, const RevocWitness* revoc,
+      bool public_only) const {
     check(b.kind[0].size() == nstep_[0] && b.kind[1].size() == nstep_[1],
           "step copies");
     std::vector<std::unique_ptr<PackedLayer<Field>>> r;
@@ -485,6 +519,18 @@ class SlhDsaCredential {
     r.push_back(std::make_unique<PackedLayer<Field>>(
         1, public_only ? AgeCircuit<LC>::kNPub : age_->ninputs, f_));
     fill_age(*r.back(), ts, public_only);
+    if (revoc_depth_ > 0) {
+      r.push_back(std::make_unique<PackedLayer<Field>>(
+          1, public_only ? 1 : revoc_leaf_->ninputs, f_));
+      if (public_only) {
+        r.back()->set_bit(0, 0, true);
+      } else {
+        fill_revoc_leaf(*r.back(), *revoc, false);
+      }
+      r.push_back(std::make_unique<PackedLayer<Field>>(
+          revoc_depth_, public_only ? 1 : revoc_mux_->ninputs, f_));
+      fill_merkle_mux(*r.back(), b.revoc_mux, public_only);
+    }
     for (size_t k = 0; k < step_parts(); ++k) {
       const Circuit<Field>& c = step(k);
       const bool one = k >= parts_of(false);
@@ -577,9 +623,10 @@ class SlhDsaCredential {
   const LwePublic<LP> lwe_;
   const slh_dsa::ZkRs<Field> rs_;
   const MlDsaRs<FieldQ> rsq_{ml_dsa::Fq()};
+  const size_t revoc_depth_;
   size_t nstep_[2] = {0, 0};  // general and one-block step copies
   std::unique_ptr<Circuit<Field>> step_full_[2], step_last_[2];
-  std::unique_ptr<Circuit<Field>> sponge_, age_;
+  std::unique_ptr<Circuit<Field>> sponge_, age_, revoc_leaf_, revoc_mux_;
   std::unique_ptr<Circuit<FieldQ>> sponge_q_, lwec_;
   std::unique_ptr<ZkMultiLayout<Field>> lay_;
   std::unique_ptr<ZkMultiLayout<FieldQ>> lay_q_;

@@ -26,7 +26,7 @@ use pqc::lwe::{self, Ciphertext, MSG_BYTES};
 use pqc::shake::{self, Digest};
 use pqc::sig::{PqSig, Selected};
 
-use crate::credential::{days_ms, eighteen_years_ms, BASE_NOW_MS, NUM_ATTRS};
+use crate::{days_ms, eighteen_years_ms, BASE_NOW_MS, NUM_ATTRS};
 
 pub const ATTR_BYTES: usize = 32;
 /// `SHAKE256(pk, 64 bytes)`.

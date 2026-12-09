@@ -1,5 +1,4 @@
-//! Runs direct-decrypt then link-decrypt (direct-decrypt only in the
-//! post-quantum build), sharing one crypto context.
+//! Runs direct-decrypt then link-decrypt, sharing one crypto context.
 
 use anyhow::Result;
 use bench_core::cli::Out;
