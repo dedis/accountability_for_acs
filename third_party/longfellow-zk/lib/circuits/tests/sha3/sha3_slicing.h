@@ -30,7 +30,7 @@ namespace proofs {
 #ifndef PROOFS_SHA3_SLICE_PERIOD
 #define PROOFS_SHA3_SLICE_PERIOD 6
 #endif
-static inline bool sha3_slice_at(size_t round) {
+static constexpr bool sha3_slice_at(size_t round) {
   constexpr size_t period = PROOFS_SHA3_SLICE_PERIOD;
   // We always slice at the final round 23.  In
   // addition, we may slice at other rounds as well.

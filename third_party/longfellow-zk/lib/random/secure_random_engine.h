@@ -19,17 +19,46 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
+#include "openssl/crypto.h"
 #include "random/random.h"
 #include "util/crypto.h"
 
 namespace proofs {
 
-// SecureRandomEngine is a RandomEngine that uses openssl.
+// SecureRandomEngine is a RandomEngine that uses OpenSSL, buffering 4 KB per
+// CSPRNG call to avoid per-element DRBG lock/rekey overhead (not upstream).
 class SecureRandomEngine : public RandomEngine {
  public:
   SecureRandomEngine() = default;
-  void bytes(uint8_t* buf, size_t n) override { rand_bytes(buf, n); }
+  ~SecureRandomEngine() override { OPENSSL_cleanse(buf_, sizeof(buf_)); }
+  SecureRandomEngine(const SecureRandomEngine&) = delete;
+  SecureRandomEngine& operator=(const SecureRandomEngine&) = delete;
+
+  void bytes(uint8_t* out, size_t n) override {
+    while (n > 0) {
+      if (pos_ == kBufSize) {
+        if (n >= kBufSize) {
+          rand_bytes(out, n);
+          return;
+        }
+        rand_bytes(buf_, kBufSize);
+        pos_ = 0;
+      }
+      const size_t avail = kBufSize - pos_;
+      const size_t take = n < avail ? n : avail;
+      std::memcpy(out, buf_ + pos_, take);
+      pos_ += take;
+      out += take;
+      n -= take;
+    }
+  }
+
+ private:
+  static constexpr size_t kBufSize = 4096;
+  uint8_t buf_[kBufSize];
+  size_t pos_ = kBufSize;
 };
 
 }  // namespace proofs

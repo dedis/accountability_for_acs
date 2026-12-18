@@ -28,6 +28,16 @@ TEST(MlDsa65ZK, ProvesAndVerifies) {
   EXPECT_FALSE(h.Verify(/*tamper=*/true));
 }
 
+TEST(MlDsa65ZK, ProvesAndVerifiesSha256) {
+  set_log_level(ERROR);
+  const auto example = ml_dsa_65::GetMlDsa65Examples()[0];
+  MlDsaZkHarness<ml_dsa::MLDsa65Params, MlDsaZkCategory3, Sha256Crypto> h(
+      example.pkey, example.sig, example.msg, example.ctx);
+  ASSERT_TRUE(h.Prove());
+  EXPECT_TRUE(h.Verify());
+  EXPECT_FALSE(h.Verify(/*tamper=*/true));
+}
+
 TEST(MlDsa65ZK, Soundness) {
   const ZkSoundness s = MakeHarness().Soundness();
   printf("ML-DSA-65: sumcheck %.1f proximity %.1f field %.1f linear %.1f "

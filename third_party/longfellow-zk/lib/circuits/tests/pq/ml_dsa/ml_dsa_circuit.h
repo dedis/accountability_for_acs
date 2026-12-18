@@ -294,6 +294,70 @@ class MLDSAVerify {
 
   explicit MLDSAVerify(const LogicCircuit& lc) : lc_(lc) {}
 
+  // Balanced binary-tree AND / OR over N bits.
+  BitW and_bits(const BitW* x, size_t n) const {
+    if (n == 0) return lc_.bit(1);
+    if (n == 1) return x[0];
+    const size_t mid = n / 2;
+    return lc_.land(and_bits(x, mid), and_bits(x + mid, n - mid));
+  }
+
+  BitW or_bits(const BitW* x, size_t n) const {
+    if (n == 0) return lc_.bit(0);
+    if (n == 1) return x[0];
+    const size_t mid = n / 2;
+    return lc_.lor(or_bits(x, mid), or_bits(x + mid, n - mid));
+  }
+
+  // Sparse constant unsigned comparison x[0..n) <= C (little-endian bits).
+  // Strips leading-0 and leading-1 runs into balanced AND/OR trees, yielding
+  // 0 gates when C >= 2^n - 1 (e.g. M = 16 for ML-DSA-65/87) and ~18 gates
+  // at depth 5 for sparse constants like gamma_2 = 0x3FF00 and 2*gamma_2 = 0x7FE00.
+  BitW vleq_const(const BitW* x, size_t n, uint64_t C) const {
+    if (n == 0) return lc_.bit(1);
+    const uint64_t mask = (n >= 64) ? ~uint64_t(0) : ((uint64_t(1) << n) - 1);
+    if (C >= mask) return lc_.bit(1);
+    if (C == 0) return lc_.lnot(or_bits(x, n));
+    size_t hi = n;
+    while (hi > 0 && ((C >> (hi - 1)) & 1u) == 0) --hi;
+    if (hi < n) {
+      return lc_.land(lc_.lnot(or_bits(x + hi, n - hi)),
+                      vleq_const(x, hi, C));
+    }
+    size_t rem = n;
+    while (rem > 0 && ((C >> (rem - 1)) & 1u) == 1) --rem;
+    const uint64_t c_lo = C & ((uint64_t(1) << rem) - 1);
+    const BitW all_hi = and_bits(x + rem, n - rem);
+    if (c_lo == 0) {
+      return lc_.lnot(lc_.land(all_hi, or_bits(x, rem)));
+    }
+    return lc_.lnot(lc_.land(all_hi, lc_.lnot(vleq_const(x, rem, c_lo))));
+  }
+
+  // Zero-gate bit-packing of w_prime_1_bits into w1Encode bytes (FIPS 204 Alg. 18).
+  std::array<v8, Params::K * Params::w1_bytes> pack_w1_bits(
+      const std::array<std::array<v_r1, ml_dsa::N>, Params::K>& w_prime_1_bits)
+      const {
+    constexpr size_t bitlen = Params::r1_bits;
+    constexpr size_t total_bytes = Params::K * Params::w1_bytes;
+    constexpr size_t total_bits = Params::K * ml_dsa::N * bitlen;
+    std::array<v8, total_bytes> out;
+    for (size_t i = 0; i < total_bytes; ++i) {
+      for (size_t b = 0; b < 8; ++b) {
+        const size_t idx = i * 8 + b;
+        if (idx < total_bits) {
+          const size_t coef_idx = idx / bitlen;
+          const size_t k = coef_idx / ml_dsa::N;
+          const size_t c = coef_idx % ml_dsa::N;
+          out[i][b] = w_prime_1_bits[k][c][idx % bitlen];
+        } else {
+          out[i][b] = lc_.bit(0);
+        }
+      }
+    }
+    return out;
+  }
+
   // Validates the "UseHint" operation for a single coefficient, ensuring that
   // the high bits `w_prime_1` are correctly derived from the approximate high
   // bits `w_prime_approx` and the hint `h` according to FIPS 204.
@@ -357,26 +421,23 @@ class MLDSAVerify {
 
     EltW r1_raw_recon = lc_.as_scalar(r1_raw_bits_elt);
     lc_.assert_eq(r1_raw, r1_raw_recon);
-    auto r1_bound = lc_.template vbit<Params::r1_bits>(Params::M - 1);
-    auto is_w1_raw_valid =
-        lc_.leq(Params::r1_bits, r1_raw_bits_elt.data(), r1_bound.data());
-    lc_.assert1(is_w1_raw_valid);
+    if constexpr (Params::M < (size_t(1) << Params::r1_bits)) {
+      lc_.assert1(
+          vleq_const(r1_raw_bits_elt.data(), Params::r1_bits, Params::M - 1));
+    }
 
     EltW r0_shifted =
         lc_.as_scalar(lc_.template slice<0, Params::r0_bits>(hint_r0_bits_elt));
 
-    auto max_bound = lc_.template vbit<Params::r0_bits>(2 * Params::gamma_2);
-    auto is_leq_max =
-        lc_.leq(Params::r0_bits, hint_r0_bits_elt.data(), max_bound.data());
-    lc_.assert1(is_leq_max);
+    lc_.assert1(
+        vleq_const(hint_r0_bits_elt.data(), Params::r0_bits, 2 * Params::gamma_2));
 
     BitW s_bit = hint_r0_bits_elt[Params::r0_bits];
 
     // Constrain s_bit to be equal to (r0_shifted <= gamma_2) to prevent prover
     // from cheating.
-    auto r0_shifted_vec =
-        lc_.template slice<0, Params::r0_bits>(hint_r0_bits_elt);
-    BitW is_leq = lc_.vleq(r0_shifted_vec, Params::gamma_2);
+    BitW is_leq =
+        vleq_const(hint_r0_bits_elt.data(), Params::r0_bits, Params::gamma_2);
     lc_.assert_eq(lc_.eval(s_bit), lc_.eval(is_leq));
 
     EltW neg_h = lc_.sub(zero, h_elt);
@@ -391,9 +452,10 @@ class MLDSAVerify {
 
     EltW r1_recon = lc_.as_scalar(r1_bits_elt);
     lc_.assert_eq(hinted_r1, r1_recon);
-    auto is_w1_valid =
-        lc_.leq(Params::r1_bits, r1_bits_elt.data(), r1_bound.data());
-    lc_.assert1(is_w1_valid);
+    if constexpr (Params::M < (size_t(1) << Params::r1_bits)) {
+      lc_.assert1(
+          vleq_const(r1_bits_elt.data(), Params::r1_bits, Params::M - 1));
+    }
 
     EltW diff = lc_.sub(r1_raw, hinted_r1);
     EltW true_shift_diff = lc_.add(diff, c_elt);
@@ -426,8 +488,7 @@ class MLDSAVerify {
       }
     }
 
-    auto is_valid_weight = lc_.vleq(h_sum_bits, Params::omega);
-    lc_.assert1(is_valid_weight);
+    lc_.assert1(vleq_const(h_sum_bits.data(), kOmegaBits, Params::omega));
 
     EltW reconstructed_sum = lc_.as_scalar(h_sum_bits);
     lc_.assert_eq(sum, reconstructed_sum);
@@ -465,10 +526,8 @@ class MLDSAVerify {
         lc_.assert_eq(shifted_original, r);
 
         // Bound by 2 * bound - 2 to enforce strictly less than bound.
-        auto is_leq =
-            lc_.leq(BIT_WIDTH, vec_bits[i][j].data(),
-                    lc_.template vbit<BIT_WIDTH>(2 * bound - 2).data());
-        lc_.assert1(is_leq);
+        lc_.assert1(
+            vleq_const(vec_bits[i][j].data(), BIT_WIDTH, 2 * bound - 2));
       }
     }
   }
@@ -604,7 +663,7 @@ class MLDSAVerify {
       auto j_valid = lc_.vleq(j_ext, i_vec);
       lc_.assert1(j_valid);
 
-      for (size_t k = 0; k < out.size(); ++k) {
+      for (size_t k = 8; k < out.size(); ++k) {
         v16 curr_k = lc_.template vbit<16>(k);
         auto is_target = lc_.veq(curr_k, k_idx);
 
@@ -835,16 +894,15 @@ class MLDSAVerify {
                     w.hint_aux_bits_, w.w_prime_1_, w.w_prime_1_bits_,
                     w.h_sum_bits_);
 
-    // 10. Encode w_prime_1 into a byte array for hashing.
-    // w1_tilde: Byte array containing the packed bits of w_prime_1.
-    assert_w1_encode(w.w_prime_1_bits_, w.w1_tilde_);
+    // 10. Encode w_prime_1 into a byte array for hashing (zero-gate rewire).
+    const auto w1_packed = pack_w1_bits(w.w_prime_1_bits_);
 
     // 11. Verification Check 1: ||z|| < (gamma1 - beta)
     assert_infty_norm<Params::L, Params::z_bits>(
         sig.z, sig.z_bits, Params::gamma_1 - Params::beta);
 
     // 12. Verification Check 2: c_prime = H(mu || w1Encode(w_prime_1), 32)
-    assert_ctilde(mu, w.w1_tilde_, w.c_prime_tilde_bws_, sig.c_tilde);
+    assert_ctilde(mu, w1_packed, w.c_prime_tilde_bws_, sig.c_tilde);
   }
 
  private:

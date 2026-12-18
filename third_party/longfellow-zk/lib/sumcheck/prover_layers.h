@@ -806,12 +806,45 @@ class ProverLayers {
                    TranscriptSumcheck<Field, Crypto>& ts, bindings& bnd,
                    size_t layer, size_t logw, Eqs<Field>* EQ,
                    HQuad<Field>* EQUAD, Dense<Field>* W, const Field& F,
-                   bool lazy = false) {
+                   bool lazy = false, const PackedLayer* packed_w = nullptr) {
     bnd.logv = logw;
     Elt eq0 = EQ->scalar();
 
-    W->reshape(W->n1_);
-    check(W->n1_ == 1, "W->n1_ == 1");
+    const bool use_base0 = packed_w != nullptr && logw > 0 &&
+                           Coords::kOn && !Field::kCharacteristicTwo;
+    using Sub = typename Coords::Scalar;
+    corner_t n0 = 0;
+    std::vector<uint8_t> wkind;
+    std::vector<Sub> wbase;
+    if (use_base0) {
+      if constexpr (Coords::kOn && !Field::kCharacteristicTwo) {
+        n0 = packed_w->n1();
+        W->n0_ = n0;
+        W->n1_ = 1;
+        wkind.resize(n0);
+        wbase.resize(n0);
+        const auto& bf = F.base_field();
+        const Sub bz = bf.zero(), bo = bf.one();
+        for (corner_t i = 0; i < n0; ++i) {
+          if (const uint64_t* b = packed_w->bits(i)) {
+            const uint8_t bit = static_cast<uint8_t>(b[0] & 1u);
+            wkind[i] = bit;
+            wbase[i] = bit ? bo : bz;
+          } else if (const Sub* s = packed_w->base(i)) {
+            wbase[i] = s[0];
+            wkind[i] = s[0] == bz ? 0 : (s[0] == bo ? 1 : 2);
+          } else {
+            wkind[i] = 3;
+            wbase[i] = bz;
+            W->v_[i] = packed_w->full(i)[0];
+          }
+        }
+      }
+    } else {
+      W->reshape(W->n1_);
+      check(W->n1_ == 1, "W->n1_ == 1");
+      n0 = W->n0_;
+    }
 
     // To save memory, we avoid cloning W. Instead, we use a single temporary
     // buffer Wtmp of size N/2 and start with both hand-pointers WH[0,1]
@@ -819,12 +852,12 @@ class ProverLayers {
     // out-of-place from W into Wtmp, and we then update WH[0] to point to Wtmp.
     // Hand 1 is then bound in-place in W. This strategy uses 1.5N space instead
     // of 2N.
-    auto Wtmp = std::make_unique<Dense<Field>>((W->n0_ + 1) / 2, 1);
+    auto Wtmp = std::make_unique<Dense<Field>>((n0 + 1) / 2, 1);
     Dense<Field>* WH[2] = {W, W};
 
     // QW has at most W->n0_ elements; one allocation for all rounds (not
     // upstream).
-    Dense<Field> QW(W->n0_, 1);
+    Dense<Field> QW(n0, 1);
 
     for (size_t round = 0; round < logw; ++round) {
       for (size_t hand = 0; hand < 2; hand++) {
@@ -836,15 +869,62 @@ class ProverLayers {
         size_t ohand = 1 - hand;
 
         // QW[l] = SUM_{r} Q[l,r] W[r]
-        for (index_t i = 0; i < EQUAD->n_; ++i) {
-          const corner_t p0(EQUAD->hc_[i].h[hand]);
-          const corner_t p1(EQUAD->hc_[i].h[ohand]);
-          F.add(QW.v_[p0], F.mulf(EQUAD->vc_[i].v, WH[ohand]->v_[p1]));
+        if (use_base0 && round == 0 && hand == 0) {
+          if constexpr (Coords::kOn && !Field::kCharacteristicTwo) {
+            for (index_t i = 0; i < EQUAD->n_; ++i) {
+              const corner_t p1(EQUAD->hc_[i].h[ohand]);
+              const uint8_t k = wkind[p1];
+              if (k == 0) continue;
+              const corner_t p0(EQUAD->hc_[i].h[hand]);
+              if (k == 1) {
+                F.add(QW.v_[p0], EQUAD->vc_[i].v);
+              } else if (k == 2) {
+                F.add(QW.v_[p0], F.mulf(EQUAD->vc_[i].v, wbase[p1]));
+              } else {
+                F.add(QW.v_[p0], F.mulf(EQUAD->vc_[i].v, W->v_[p1]));
+              }
+            }
+          }
+        } else {
+          for (index_t i = 0; i < EQUAD->n_; ++i) {
+            const corner_t p0(EQUAD->hc_[i].h[hand]);
+            const corner_t p1(EQUAD->hc_[i].h[ohand]);
+            F.add(QW.v_[p0], F.mulf(EQUAD->vc_[i].v, WH[ohand]->v_[p1]));
+          }
         }
 
         // SUM_{l} QW[l] W[l].
         WPoly sum{};
-        if (lazy) {
+        if (use_base0 && round == 0) {
+          if constexpr (Coords::kOn && !Field::kCharacteristicTwo) {
+            const auto& bf = F.base_field();
+            const Sub bz = bf.zero();
+            auto s0 = Mac::zero(F), s2 = Mac::zero(F);
+            for (corner_t l = 0; l < QW.n0_; l += 2) {
+              const FWPoly b = FWPoly::extend(QW.t2_at_corners(l, 0, F), F);
+              const uint8_t k0 = wkind[l];
+              const uint8_t k1 = (l + 1 < n0) ? wkind[l + 1] : 0;
+              if (k0 < 3 && k1 < 3) {
+                const Sub a0 = wbase[l];
+                const Sub a1 = (l + 1 < n0) ? wbase[l + 1] : bz;
+                const Sub a2 = bf.subf(bf.addf(a1, a1), a0);
+                if (a0 != bz) Mac::mac(s0, b[0], a0, F);
+                if (a2 != bz) Mac::mac(s2, b[2], a2, F);
+              } else {
+                const Elt w0 = k0 < 3 ? F.of_scalar(wbase[l]) : W->v_[l];
+                const Elt w1 =
+                    (l + 1 >= n0)
+                        ? F.zero()
+                        : (k1 < 3 ? F.of_scalar(wbase[l + 1]) : W->v_[l + 1]);
+                const Elt a2 = F.subf(F.addf(w1, w1), w0);
+                Mac::mac(s0, w0, b[0], F);
+                Mac::mac(s2, a2, b[2], F);
+              }
+            }
+            sum.t_[0] = Mac::reduce(s0, F);
+            sum.t_[2] = Mac::reduce(s2, F);
+          }
+        } else if (lazy) {
           // At the points 0 and 2 (p(1) is implied), summed before the
           // reduction (not upstream; MacOf): the same polynomial.
           auto s0 = Mac::zero(F), s2 = Mac::zero(F);
@@ -870,7 +950,43 @@ class ProverLayers {
         bnd.g[hand][round] = rnd;
 
         // bind the r variable in W[hand] and QUAD
-        if (round == 0 && hand == 0) {
+        if (use_base0 && round == 0) {
+          if constexpr (Coords::kOn && !Field::kCharacteristicTwo) {
+            Dense<Field>* dst = (hand == 0) ? Wtmp.get() : W;
+            const auto& bf = F.base_field();
+            const Sub bz = bf.zero(), bo = bf.one();
+            const corner_t half = (n0 + 1) / 2;
+            for (corner_t j = 0; j < half; ++j) {
+              const corner_t l = 2 * j;
+              const corner_t r = l + 1;
+              const uint8_t k0 = wkind[l];
+              const uint8_t k1 = (r < n0) ? wkind[r] : 0;
+              if (k0 < 3 && k1 < 3) {
+                const Sub a0 = wbase[l];
+                const Sub a1 = (r < n0) ? wbase[r] : bz;
+                const Sub d = bf.subf(a1, a0);
+                if (d == bz) {
+                  dst->v_[j] = F.of_scalar(a0);
+                } else if (d == bo) {
+                  dst->v_[j] = rnd;
+                  bf.add(dst->v_[j].e[0], a0);
+                } else {
+                  dst->v_[j] = F.mulf(rnd, d);
+                  bf.add(dst->v_[j].e[0], a0);
+                }
+              } else {
+                const Elt w0 = k0 < 3 ? F.of_scalar(wbase[l]) : W->v_[l];
+                const Elt w1 =
+                    (r >= n0)
+                        ? F.zero()
+                        : (k1 < 3 ? F.of_scalar(wbase[r]) : W->v_[r]);
+                dst->v_[j] = F.addf(w0, F.mulf(rnd, F.subf(w1, w0)));
+              }
+            }
+            dst->n0_ = half;
+            if (hand == 0) WH[0] = dst;
+          }
+        } else if (round == 0 && hand == 0) {
           WH[0] = Wtmp.get();
           WH[0]->bind(rnd, *W, F);
         } else {
@@ -1586,6 +1702,13 @@ class ProverLayers {
     check(EQ->n() == W.n0(), "EQ->n() == W.n0()");
     if (logc == 0) {
       check(work->v_.size() >= W.n1(), "work buffer too small");
+      if constexpr (Coords::kOn && !Field::kCharacteristicTwo) {
+        if (logw > 0) {
+          hand_rounds(pr, pad, ts, bnd, ly, logw, EQ, EQUAD, work, F,
+                      /*lazy=*/true, &W);
+          return;
+        }
+      }
       W.unpack(*work);
       hand_rounds(pr, pad, ts, bnd, ly, logw, EQ, EQUAD, work, F,
                   /*lazy=*/true);

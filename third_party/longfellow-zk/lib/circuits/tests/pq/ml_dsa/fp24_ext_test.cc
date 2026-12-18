@@ -12,9 +12,12 @@
 #include "algebra/fp24.h"
 #include "algebra/fp24_6.h"
 #include "algebra/fp24_ext.h"
+#include "algebra/fp24_ntt_convolution.h"
 #include "algebra/reed_solomon.h"
 #include "algebra/reed_solomon_componentwise.h"
 #include "algebra/reed_solomon_extension.h"
+#include "circuits/tests/pq/ml_dsa/ml_dsa_fast_circuit.h"
+#include "circuits/tests/pq/ml_dsa/ml_dsa_ref.h"
 #include "circuits/tests/pq/ml_dsa/ml_dsa_shared.h"
 #include "ligero/ligero_verifier.h"
 #include "random/transcript.h"
@@ -198,6 +201,72 @@ TEST(Fp24Ext, ComponentwiseReedSolomon) {
     for (size_t i = 0; i < m; ++i) {
       EXPECT_EQ(got[i].e, want[i].e) << "kind " << kind << " i " << i;
     }
+  }
+}
+
+TEST(Fp24Ext, NttConvolutionMatchesCrt) {
+  const Fp24& q = ml_dsa::Fq();
+  const Fp24NttConvolutionFactory ntt_factory(q);
+  const CrtConvolutionFactory<CRT<1, Fp24>, Fp24> crt_factory(q);
+  const ReedSolomonFactory<Fp24, Fp24NttConvolutionFactory> rs_ntt(ntt_factory,
+                                                                   q);
+  const ReedSolomonFactory<Fp24, CrtConvolutionFactory<CRT<1, Fp24>, Fp24>>
+      rs_crt(crt_factory, q);
+  Transcript rng((uint8_t*)"ntt", 3);
+  const std::pair<size_t, size_t> cases[] = {
+      {17, 64}, {50, 300}, {512, 4096}, {1024, 8192}, {100, 9000}};
+  for (const auto& [n, m] : cases) {
+    std::vector<Fp24::Elt> got(m), want(m);
+    for (size_t i = 0; i < n; ++i) {
+      got[i] = want[i] = rng.elt(q);
+    }
+    rs_ntt.make(n, m)->interpolate(got.data());
+    rs_crt.make(n, m)->interpolate(want.data());
+    for (size_t i = 0; i < m; ++i) {
+      EXPECT_EQ(got[i], want[i]) << "n=" << n << " m=" << m << " i=" << i;
+    }
+  }
+}
+
+TEST(Fp24Ext, Degree12ScalarMulMatchesBase) {
+  const Fp24& q = ml_dsa::Fq();
+  const Fp24Ext<12> F(q, kBeta);
+  Transcript rng((uint8_t*)"smul", 4);
+  for (size_t trial = 0; trial < 500; ++trial) {
+    const Fp24Ext<12>::Elt a = rng.elt(F);
+    const Fp24::Elt s = trial == 0 ? q.zero()
+                       : trial == 1 ? q.one()
+                       : trial == 2 ? Fp24::Elt{q.m_ - 1}
+                                    : rng.elt(q);
+    const Fp24Ext<12>::Elt got = F.mulf(a, s);
+    for (size_t i = 0; i < 12; ++i) {
+      EXPECT_EQ(got.e[i], q.mulf(a.e[i], s)) << "trial=" << trial << " i=" << i;
+    }
+  }
+}
+
+TEST(Fp24Ext, NttTransposeMatchesInnerProduct) {
+  const Fp24& q = ml_dsa::Fq();
+  const Fp24Ext<12> F(q, kBeta);
+  Transcript rng((uint8_t*)"nttt", 4);
+  for (size_t trial = 0; trial < 10; ++trial) {
+    ml_dsa::Rq x;
+    std::array<Fp24Ext<12>::Elt, ml_dsa::N> y;
+    for (size_t i = 0; i < ml_dsa::N; ++i) {
+      x[i] = rng.elt(q);
+      y[i] = rng.elt(F);
+    }
+    ml_dsa::Rq nx = x;
+    ml_dsa::Ntt(nx);
+    std::array<Fp24Ext<12>::Elt, ml_dsa::N> ty = y;
+    ml_dsa::NttT(ty, F);
+
+    Fp24Ext<12>::Elt lhs = F.zero(), rhs = F.zero();
+    for (size_t i = 0; i < ml_dsa::N; ++i) {
+      F.add(lhs, F.mulf(ty[i], x[i]));
+      F.add(rhs, F.mulf(y[i], nx[i]));
+    }
+    EXPECT_EQ(lhs, rhs) << "trial=" << trial;
   }
 }
 

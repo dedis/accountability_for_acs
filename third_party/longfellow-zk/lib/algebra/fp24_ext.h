@@ -80,9 +80,37 @@ class Fp24Ext {
   const BaseField& base_field() const { return f_; }
 
   void add(Elt& a, const Elt& y) const {
+#if defined(__aarch64__)
+    if constexpr (K == 12) {
+      static_assert(sizeof(Elt) == K * sizeof(uint32_t));
+      uint32_t* pa = &a.e[0].n;
+      const uint32_t* py = &y.e[0].n;
+      const uint32x4_t vq = vdupq_n_u32(f_.m_);
+      for (size_t i = 0; i < 12; i += 4) {
+        const uint32x4_t s = vaddq_u32(vld1q_u32(pa + i), vld1q_u32(py + i));
+        vst1q_u32(pa + i, vsubq_u32(s, vandq_u32(vcgeq_u32(s, vq), vq)));
+      }
+      return;
+    }
+#endif
     for (size_t i = 0; i < K; ++i) f_.add(a.e[i], y.e[i]);
   }
   void sub(Elt& a, const Elt& y) const {
+#if defined(__aarch64__)
+    if constexpr (K == 12) {
+      static_assert(sizeof(Elt) == K * sizeof(uint32_t));
+      uint32_t* pa = &a.e[0].n;
+      const uint32_t* py = &y.e[0].n;
+      const uint32x4_t vq = vdupq_n_u32(f_.m_);
+      for (size_t i = 0; i < 12; i += 4) {
+        const uint32x4_t va = vld1q_u32(pa + i);
+        const uint32x4_t vb = vld1q_u32(py + i);
+        const uint32x4_t d = vsubq_u32(va, vb);
+        vst1q_u32(pa + i, vaddq_u32(d, vandq_u32(vcltq_u32(va, vb), vq)));
+      }
+      return;
+    }
+#endif
     for (size_t i = 0; i < K; ++i) f_.sub(a.e[i], y.e[i]);
   }
   void mul(Elt& a, const Elt& y) const {
@@ -93,6 +121,36 @@ class Fp24Ext {
     for (size_t i = 0; i < K; ++i) a.e[i] = f_.reduce(m[i]);
   }
   void mul(Elt& a, const Scalar& y) const {
+#if defined(__aarch64__)
+    if constexpr (K == 12) {
+      static_assert(sizeof(Elt) == K * sizeof(uint32_t));
+      if (f_.m_ == 8380417u) {
+        constexpr uint32_t kQ = 8380417u;
+        constexpr uint32_t kQInvNeg = 0xfc7fdfffu;
+        constexpr uint64_t kRModQ = 4193792u;
+        const uint32_t ym = f_.reduce(uint64_t(y.n) * kRModQ).n;
+        const uint32x4_t vq = vdupq_n_u32(kQ);
+        const uint32x2_t vq_lo = vdup_n_u32(kQ);
+        const uint32x4_t vqinv = vdupq_n_u32(kQInvNeg);
+        const uint32x2_t vym = vdup_n_u32(ym);
+        uint32_t* pa = &a.e[0].n;
+        for (size_t i = 0; i < 12; i += 4) {
+          const uint32x4_t va = vld1q_u32(pa + i);
+          uint64x2_t p0 = vmull_u32(vget_low_u32(va), vym);
+          uint64x2_t p1 = vmull_u32(vget_high_u32(va), vym);
+          const uint32x4_t plo =
+              vuzp1q_u32(vreinterpretq_u32_u64(p0), vreinterpretq_u32_u64(p1));
+          const uint32x4_t t = vmulq_u32(plo, vqinv);
+          p0 = vmlal_u32(p0, vget_low_u32(t), vq_lo);
+          p1 = vmlal_u32(p1, vget_high_u32(t), vq_lo);
+          const uint32x4_t r =
+              vuzp2q_u32(vreinterpretq_u32_u64(p0), vreinterpretq_u32_u64(p1));
+          vst1q_u32(pa + i, vsubq_u32(r, vandq_u32(vcgeq_u32(r, vq), vq)));
+        }
+        return;
+      }
+    }
+#endif
     for (size_t i = 0; i < K; ++i) f_.mul(a.e[i], y);
   }
 
@@ -113,6 +171,22 @@ class Fp24Ext {
     count(a);
   }
   void mac(Acc& a, const Elt& x, const Scalar& y) const {
+#if defined(__aarch64__)
+    if constexpr (K == 12) {
+      static_assert(sizeof(Elt) == K * sizeof(uint32_t));
+      const uint32_t* px = &x.e[0].n;
+      const uint32x2_t vy = vdup_n_u32(y.n);
+      for (size_t i = 0; i < 12; i += 4) {
+        const uint32x4_t vx = vld1q_u32(px + i);
+        vst1q_u64(a.m + i,
+                  vmlal_u32(vld1q_u64(a.m + i), vget_low_u32(vx), vy));
+        vst1q_u64(a.m + i + 2,
+                  vmlal_u32(vld1q_u64(a.m + i + 2), vget_high_u32(vx), vy));
+      }
+      count(a);
+      return;
+    }
+#endif
     for (size_t i = 0; i < K; ++i) {
       a.m[i] += static_cast<uint64_t>(x.e[i].n) * y.n;
     }
@@ -124,6 +198,34 @@ class Fp24Ext {
   // Each term adds at most (q - 1)^2, a K-th of a product term.
   void mac_backward(Acc& a, const Elt* x, const Scalar* y, size_t n) const {
     check(a.n == 0 && n < kmac_, "mac_backward: an empty accumulator");
+#if defined(__aarch64__)
+    if constexpr (K == 12) {
+      static_assert(sizeof(Elt) == K * sizeof(uint32_t));
+      uint64x2_t m0 = vdupq_n_u64(0), m1 = vdupq_n_u64(0), m2 = vdupq_n_u64(0),
+                 m3 = vdupq_n_u64(0), m4 = vdupq_n_u64(0), m5 = vdupq_n_u64(0);
+      for (size_t j = 0; j < n; ++j) {
+        const uint32x2_t vy = vdup_n_u32(y[-static_cast<ptrdiff_t>(j)].n);
+        const uint32_t* px = &x[j].e[0].n;
+        const uint32x4_t x0 = vld1q_u32(px);
+        const uint32x4_t x1 = vld1q_u32(px + 4);
+        const uint32x4_t x2 = vld1q_u32(px + 8);
+        m0 = vmlal_u32(m0, vget_low_u32(x0), vy);
+        m1 = vmlal_u32(m1, vget_high_u32(x0), vy);
+        m2 = vmlal_u32(m2, vget_low_u32(x1), vy);
+        m3 = vmlal_u32(m3, vget_high_u32(x1), vy);
+        m4 = vmlal_u32(m4, vget_low_u32(x2), vy);
+        m5 = vmlal_u32(m5, vget_high_u32(x2), vy);
+      }
+      vst1q_u64(a.m + 0, m0);
+      vst1q_u64(a.m + 2, m1);
+      vst1q_u64(a.m + 4, m2);
+      vst1q_u64(a.m + 6, m3);
+      vst1q_u64(a.m + 8, m4);
+      vst1q_u64(a.m + 10, m5);
+      a.n = (n + K - 1) / K;
+      return;
+    }
+#endif
     uint64_t m[K] = {};
     for (size_t j = 0; j < n; ++j) {
       const uint64_t s = y[-static_cast<ptrdiff_t>(j)].n;

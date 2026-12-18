@@ -36,7 +36,7 @@ proofs_add_test(ml_dsa_65_zk_test)
 proofs_add_test_digest64(ml_dsa_87_zk_test ml_dsa_87_zk_test.cc)
 foreach(PROG ml_dsa_44_zk_test ml_dsa_65_zk_test ml_dsa_87_zk_test)
   target_link_libraries(${PROG} ml_dsa sha3)
-  target_compile_definitions(${PROG} PRIVATE PROOFS_SHAKE256)
+  target_compile_definitions(${PROG} PRIVATE PROOFS_SHAKE256 PROOFS_SHA3_SLICE_PERIOD=4)
 endforeach()
 
 proofs_add_test(fp24_ext_test)
