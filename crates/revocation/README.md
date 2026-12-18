@@ -82,11 +82,12 @@ EXPERIMENT_SIZES=100,500 EXPERIMENT_RUNS=2 cargo run --release --bin revocation_
 
 ## MPC
 
-MP-SPDZ is an install, not a download: build `shamir-party.x` in an MP-SPDZ
-checkout (the recorded runs used v0.4.2), create the party certificates with
-`Scripts/setup-ssl.sh 3`, and point `MP_SPDZ_PATH` at it. To enforce post-quantum
-TLS 1.3 (`X25519MLKEM768` + `ml-dsa-65` certificates, OpenSSL >= 3.5), patch the
-MP-SPDZ checkout first:
+MP-SPDZ is an install, not a download: build `mascot-party.x` (default,
+maliciously secure, dishonest majority) and optionally `shamir-party.x`
+(semi-honest, honest majority baseline) in an MP-SPDZ checkout (tested with
+v0.4.2), create the party certificates with `Scripts/setup-ssl.sh 3`, and point
+`MP_SPDZ_PATH` at it. To enforce post-quantum TLS 1.3 (`X25519MLKEM768` +
+`ml-dsa-65` certificates, OpenSSL >= 3.5), patch the MP-SPDZ checkout first:
 
 ```bash
 python3 crates/revocation/mpc/patch_pq_tls.py /path/to/mp-spdz
@@ -100,14 +101,24 @@ On macOS:
 - The AirPlay receiver holds port 5000, MP-SPDZ's default base port: set
   `MP_SPDZ_PORT` (for example 15000), which the drivers pass as `-pn`.
 
-A run that takes longer than `MP_SPDZ_TIMEOUT_S` seconds (default 3600) is
-stopped. A compiled program is reused only with the source it was compiled
-from. With Shamir among three parties, any two parties can rebuild the third's
-inputs: in the post-quantum opening, its decryption shares, and from 5 of them
-(7 at category 5) its key share. The key is then safe against one corrupt
-authority, not two.
+All MPC drivers default to `--protocol mascot` (`MP_SPDZ_PROTOCOL=mascot`),
+passing `-e -d` to `mascot-party.x` so inter-party traffic uses TLS (`-e`) and
+direct peer-to-peer openings (`-d`). Pass `--protocol shamir` (or
+`MP_SPDZ_PROTOCOL=shamir`) for the semi-honest Shamir baseline.
 
-Post-quantum MPC benchmarks (`pq` build):
+A run that takes longer than `MP_SPDZ_TIMEOUT_S` seconds (default 3600) is
+stopped. A compiled program is reused only with the source and compile flags it
+was compiled from. To run the three parties on separate hosts over SSH, set
+`MP_SPDZ_HOSTS=h0,h1,h2` (and optionally `MP_SPDZ_IPS=ip0,ip1,ip2` when the
+party interconnect uses different addresses than SSH).
+
+With Shamir among three parties, any two parties can rebuild the third's
+inputs (semi-honest, honest majority only). With MASCOT, privacy and integrity
+hold against up to two maliciously corrupt parties (dishonest majority; a
+cheating party can at most cause an abort).
+
+Post-quantum MPC benchmarks (`pq` build, binary-circuit Tinier/OT via
+`compile.py -B 25`):
 - `revocation_lwe_mpc` (`mpc/lwe_decrypt.mpc`): opens one CFT per MPC run,
   checking every opened message against `h` and registry membership before the
   next opens (`RESULTS_CSV` default `.work/revocation/out/mpc/lwe_decrypt.csv`).
@@ -125,7 +136,9 @@ cargo run --release --bin revocation_regenerate -- lwe-decrypt
 cargo run --release --bin revocation_regenerate -- lwe-link-decrypt
 ```
 
-Plaintext-equivalence sweep (classical build):
+Plaintext-equivalence sweep (classical build; `--mode verified` default checks
+each party's key share `s_l * G = pk_l` and decrypts inside MPC; `--mode
+blinded` and `--mode unblinded` combine PET partials inside MPC):
 
 ```bash
 MP_SPDZ_PATH=/path/to/mp-spdz bash crates/revocation/mpc/run_sweep.sh
@@ -137,6 +150,9 @@ cargo run --release --no-default-features --features classical \
 |-----|---------|---------|
 | `MP_SPDZ_PATH` | — | MP-SPDZ install (**required**) |
 | `MP_SPDZ_PORT` | MP-SPDZ's (5000) | Base port of the parties |
+| `MP_SPDZ_PROTOCOL` | `mascot` | MPC protocol (`mascot` or `shamir`) |
+| `MP_SPDZ_HOSTS` | — | Optional comma-separated SSH hosts for multi-node runs |
+| `MP_SPDZ_IPS` | `MP_SPDZ_HOSTS` | Optional comma-separated interconnect IPs for parties |
 | `NUMS` | `10 20 50 100 200 500 1000` | CFT set sizes |
 | `ITERATIONS` | `10` | Runs per size |
 | `TAU` | `2` | Predicate threshold |
@@ -146,7 +162,7 @@ cargo run --release --no-default-features --features classical \
 |------|------|
 | `src/` | CFTs (ElGamal under `classical`, Module-LWE under `pq`), C4 binding, the experiment grid, MP-SPDZ driver, statistics, CSV |
 | `src/bin/` | The benchmarks and tools |
-| `mpc/` | MP-SPDZ programs (`lwe_decrypt.mpc`, `lwe_link_decrypt.mpc`, `predicate_matrix_partials.mpc`), PQ TLS patch script, sweep script |
+| `mpc/` | MP-SPDZ programs (`lwe_decrypt.mpc`, `lwe_link_decrypt.mpc`, `pet_predicate_verified.mpc`, `pet_predicate_shared.mpc`), PQ TLS patch script, sweep script |
 
 ## Docker
 

@@ -3,12 +3,14 @@
 # Sweep runner for the MPC revocation benchmark (requires MP-SPDZ).
 #
 # Parameters (env vars):
-#   NUMS         space- or comma-separated CFT set sizes (default below)
-#   ITERATIONS   runs per size (default: 10)
-#   TAU          predicate threshold (default: 2)
-#   OUTDIR       sweep output directory (default: <workspace>/.work/revocation/mpc-sweep_<timestamp>)
-#   MP_SPDZ_PATH path to MP-SPDZ install (required; passed through to pet_mpc)
-#   BENCH        pet_mpc binary (default: <workspace>/target/release/revocation_pet_mpc)
+#   NUMS              space- or comma-separated CFT set sizes (default below)
+#   ITERATIONS        runs per size (default: 10)
+#   TAU               predicate threshold (default: 2)
+#   OUTDIR            sweep output directory (default: <workspace>/.work/revocation/mpc-sweep_<timestamp>)
+#   MP_SPDZ_PATH      path to MP-SPDZ install (required; passed through to pet_mpc)
+#   MP_SPDZ_PROTOCOL  mascot (default) or shamir
+#   BENCH             pet_mpc binary (default: <workspace>/target/release/revocation_pet_mpc)
+#   Extra CLI arguments are forwarded to $BENCH (e.g. --protocol shamir --mode blinded).
 #
 # Output:
 #   $OUTDIR/results.csv   raw rows from pet_mpc
@@ -46,6 +48,7 @@ STDOUT_LOG="$OUTDIR/run.stdout"
 
 export RESULTS_CSV="$CSV"
 [[ -n "${MP_SPDZ_PATH:-}" ]] && export MP_SPDZ_PATH
+[[ -n "${MP_SPDZ_PROTOCOL:-}" ]] && export MP_SPDZ_PROTOCOL
 
 total=$(( ${#NUMS_LIST[@]} * ITERATIONS ))
 {
@@ -54,6 +57,8 @@ total=$(( ${#NUMS_LIST[@]} * ITERATIONS ))
   echo "NUMS:          ${NUMS_LIST[*]}"
   echo "ITERATIONS:    $ITERATIONS  (per N)"
   echo "TAU:           $TAU"
+  echo "Protocol:      ${MP_SPDZ_PROTOCOL:-mascot}"
+  echo "Extra args:    ${*:-<none>}"
   echo "MP_SPDZ_PATH:  ${MP_SPDZ_PATH:-(unset — pet_mpc will refuse to run)}"
   echo "CSV:           $CSV"
   echo "Total runs:    $total"
@@ -61,12 +66,12 @@ total=$(( ${#NUMS_LIST[@]} * ITERATIONS ))
 } | tee -a "$LOG"
 
 start=$(date +%s)
-echo "Launching $BENCH ..." | tee -a "$LOG"
+echo "Launching $BENCH $* ..." | tee -a "$LOG"
 
 if CFT_BENCH_NUMS="$NUMS_SPACE_SEPARATED" \
    CFT_BENCH_ITERS="$ITERATIONS" \
    CFT_MIN_PID_COUNT="$TAU" \
-   "$BENCH" > "$STDOUT_LOG" 2>&1; then
+   "$BENCH" "$@" > "$STDOUT_LOG" 2>&1; then
   rc=0
   status="OK"
 else

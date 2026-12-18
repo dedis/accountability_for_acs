@@ -1,0 +1,424 @@
+# pet_predicate_verified.mpc
+#
+# The plaintext-equivalence predicate with verified decryption: no party
+# inputs a decryption share. Each authority l inputs the bits of its key share
+# s_l, which the MPC checks against its public key pk_l = s_l * G, and the MPC
+# decrypts every CFT itself:
+#
+#   P_i = C3_i - (sum_l s_l) * C1_i = ID_i      (once per CFT, not per pair)
+#
+# then tests P_i = P_j for every pair, counts per row, and reveals only the
+# bits [count_i >= tau]. With a maliciously secure protocol (MASCOT), a party
+# can at most make the run abort: it has no input other than its key share,
+# and a wrong share fails the key check before any CFT is decrypted.
+#
+# Compile (prime passed to the party binary via -P <p>, or via compile.py -P <p>):
+#   ./compile.py pet_predicate_verified <N> <tau> <parties> <curve>
+# with curve babyjubjub (p = BN254 r) or p256 (the P-256 prime).
+#
+# Inputs, every party, in this order:
+#   public data, 4N + 2*parties values: C1_i.x (N), C1_i.y (N), C3_i.x (N),
+#     C3_i.y (N), pk_l.x (parties), pk_l.y (parties). Every party enters its
+#     own copy; the MPC opens all copies and aborts unless they agree.
+#   private: the L bits of s_l, least significant first (L = bit length of the
+#     group order, rounded up to a multiple of 4: 252 for Baby Jubjub, 256 for
+#     P-256).
+#
+# Key verification runs first (before CFT decryption) using 4-bit windows on G;
+# every input bit satisfies b(b-1) = 0 and s_l * G = pk_l, combined with secret
+# random weights into one opened value + MAC check. Then the verified key-share
+# bit vectors are summed ONCE in binary over F_p into s = sum_l s_l, and a
+# single 4-bit-window scalar multiplication computes s * C1_i across all N
+# CFTs (~6x fewer projective point additions than multiplying each party share
+# separately with 2-bit windows).
+
+from Compiler.types import sint, cint
+from Compiler.library import print_ln, runtime_error_if
+from Compiler.instructions import check
+
+N = int(program.args[1])
+TAU = int(program.args[2])
+PARTIES = int(program.args[3])
+CURVE = program.args[4]
+PAIRS = N * (N - 1) // 2
+
+CURVES = {
+    'babyjubjub': dict(
+        p=21888242871839275222246405745257275088548364400416034343698204186575808495617,
+        q=2736030358979909402780800718157159386076813972158567259200215660948447373041,
+        G=(5299619240641551281634865583518297030282874472190772894086521144482721001553,
+           16950150798460657717958625567821834550301663161624707787222815936182638968203),
+    ),
+    'p256': dict(
+        p=2**256 - 2**224 + 2**192 + 2**96 - 1,
+        q=0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551,
+        G=(0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296,
+           0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5),
+    ),
+}
+assert CURVE in CURVES, 'curve must be babyjubjub or p256'
+C = CURVES[CURVE]
+P = C['p']
+assert program.prime is None or program.prime == P, 'compile with -P %d for %s' % (P, CURVE)
+L = C['q'].bit_length()
+L += (4 - L % 4) % 4  # 252 for Baby Jubjub, 256 for P-256
+M = 4 * N + 2 * PARTIES
+
+if CURVE == 'babyjubjub':
+    EA, ED = 168700, 168696
+    IDENTITY = (0, 1, 0, 1)
+    COORDS = 4
+
+    def from_affine(x, y, z=1):
+        return x, y, x * y, z
+
+    def to_proj(p):
+        return p[0], p[1], p[3]
+
+    def add(p1, p2):
+        """Twisted Edwards extended coordinates (X:Y:T:Z), add-2008-hwcd;
+        complete on Baby Jubjub (9 mults, 2 rounds)."""
+        X1, Y1, T1, Z1 = p1
+        X2, Y2, T2, Z2 = p2
+        A = X1 * X2
+        B = Y1 * Y2
+        C = ED * (T1 * T2)
+        D = Z1 * Z2
+        E = (X1 + Y1) * (X2 + Y2) - A - B
+        F = D - C
+        G = D + C
+        H = B - EA * A
+        return E * F, G * H, E * H, F * G
+
+    def neg(p1):
+        return -p1[0], p1[1], -p1[2], p1[3]
+else:
+    B256 = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b
+    IDENTITY = (0, 1, 0)
+    COORDS = 3
+
+    def from_affine(x, y, z=1):
+        return x, y, z
+
+    def to_proj(p):
+        return p
+
+    def add(p1, p2):
+        """P-256, complete projective addition for a = -3 (Renes, Costello
+        and Batina 2016, Algorithm 4)."""
+        X1, Y1, Z1 = p1
+        X2, Y2, Z2 = p2
+        xx = X1 * X2
+        yy = Y1 * Y2
+        zz = Z1 * Z2
+        xy = (X1 + Y1) * (X2 + Y2) - (xx + yy)
+        yz = (Y1 + Z1) * (Y2 + Z2) - (yy + zz)
+        xz = (X1 + Z1) * (X2 + Z2) - (xx + zz)
+        bzz3 = 3 * (xz - B256 * zz)
+        yy_m = yy - bzz3
+        yy_p = yy + bzz3
+        zz3 = 3 * zz
+        bxz3 = 3 * (B256 * xz - (zz3 + xx))
+        xx3 = 3 * xx - zz3
+        return (yy_p * xy - yz * bxz3,
+                yy_p * yy_m + xx3 * bxz3,
+                yy_m * yz + xy * xx3)
+
+    def neg(p1):
+        return p1[0], -p1[1], p1[2]
+
+
+def is_zero(v):
+    """[v = 0] = 1 - v^(p-1), using 4-bit sliding-window exponentiation."""
+    v2 = v * v
+    odd = {1: v}
+    for k in range(3, 16, 2):
+        odd[k] = odd[k - 2] * v2
+    bits = bin(P - 1)[2:]
+    i = 0
+    result = None
+    while i < len(bits):
+        if bits[i] == '0':
+            result = result * result
+            i += 1
+        else:
+            j = min(i + 4, len(bits))
+            while bits[j - 1] == '0':
+                j -= 1
+            val = int(bits[i:j], 2)
+            if result is None:
+                result = odd[val]
+            else:
+                for _ in range(j - i):
+                    result = result * result
+                result = result * odd[val]
+            i = j
+    return 1 - result
+
+
+def window4_selectors(b0, b1, b2, b3):
+    """16 one-hot indicator shares for the 4-bit window (b0 + 2*b1 + 4*b2 + 8*b3)
+    in 11 multiplications."""
+    b01 = b0 * b1
+    lo1, lo2, lo3 = b0 - b01, b1 - b01, b01
+    b23 = b2 * b3
+    hi1, hi2, hi3 = b2 - b23, b3 - b23, b23
+    sel = [None] * 16
+    for j, hj in ((1, hi1), (2, hi2), (3, hi3)):
+        s1, s2, s3 = hj * lo1, hj * lo2, hj * lo3
+        sel[4 * j + 1] = s1
+        sel[4 * j + 2] = s2
+        sel[4 * j + 3] = s3
+        sel[4 * j] = hj - s1 - s2 - s3
+    sel[1] = lo1 - sel[5] - sel[9] - sel[13]
+    sel[2] = lo2 - sel[6] - sel[10] - sel[14]
+    sel[3] = lo3 - sel[7] - sel[11] - sel[15]
+    sel[0] = 1 - (lo1 + lo2 + lo3) - (hi1 + hi2 + hi3) + (
+        sel[5] + sel[6] + sel[7] + sel[9] + sel[10] + sel[11] + sel[13] + sel[14] + sel[15]
+    )
+    return sel
+
+
+def add_bit_vectors(a_bits, b_bits):
+    """Add two lists of verified {0, 1} secret bits in F_p, returning a list of
+    length max(len(a), len(b)) + 1."""
+    n = max(len(a_bits), len(b_bits))
+    out = [None] * (n + 1)
+    carry = None
+    for k in range(n):
+        u = a_bits[k] if k < len(a_bits) else None
+        v = b_bits[k] if k < len(b_bits) else None
+        if u is None and v is None:
+            out[k] = carry
+            carry = sint(0)
+        elif u is None:
+            if carry is None:
+                out[k] = v
+            else:
+                vc = v * carry
+                out[k] = v + carry - 2 * vc
+                carry = vc
+        elif v is None:
+            if carry is None:
+                out[k] = u
+            else:
+                uc = u * carry
+                out[k] = u + carry - 2 * uc
+                carry = uc
+        else:
+            uv = u * v
+            s_uv = u + v - 2 * uv
+            if carry is None:
+                out[k] = s_uv
+                carry = uv
+            else:
+                sc = s_uv * carry
+                out[k] = s_uv + carry - 2 * sc
+                carry = uv + sc
+    out[n] = carry if carry is not None else sint(0)
+    return out
+
+
+def tree_add(points):
+    """Balanced binary tree sum of projective points: O(log len) rounds."""
+    cur = list(points)
+    while len(cur) > 1:
+        nxt = []
+        for i in range(0, len(cur) - 1, 2):
+            nxt.append(add(cur[i], cur[i + 1]))
+        if len(cur) % 2:
+            nxt.append(cur[-1])
+        cur = nxt
+    return cur[0]
+
+
+def scalar_mul_public_bases(base_pt, bits):
+    """Compute s * base_pt (vector or scalar public projective point) using
+    4-bit windows over public multiples 0..15 * 16^k * base_pt, summed in a
+    balanced binary tree."""
+    padded = list(bits)
+    while len(padded) % 4 != 0:
+        padded.append(sint(0))
+    Q = base_pt
+    terms = []
+    for k in range(len(padded) // 4):
+        # Build public multiples Q_1..Q_15 in clear arithmetic (0 secret mults).
+        mults = [IDENTITY, Q]
+        for _ in range(2, 16):
+            mults.append(add(mults[-1], Q))
+        sel = window4_selectors(
+            padded[4 * k], padded[4 * k + 1], padded[4 * k + 2], padded[4 * k + 3]
+        )
+        T = tuple(
+            sum(sel[m] * mults[m][coord] for m in range(16))
+            for coord in range(COORDS)
+        )
+        terms.append(T)
+        if 4 * (k + 1) < len(padded):
+            Q = add(mults[15], Q)  # 16 * Q
+    return tree_add(terms)
+
+
+# Inputs. Party l's stdin: its public copy, then its L key-share bits.
+copies = [sint.get_input_from(l, size=M) for l in range(PARTIES)]
+key_bits = [sint.get_input_from(l, size=L) for l in range(PARTIES)]
+
+# The public data, as every party entered it: abort on any disagreement.
+opened = [c.reveal() for c in copies]
+public = cint.Array(M)
+public.assign(opened[0])
+diff_buf = cint.Array(M)
+for l in range(1, PARTIES):
+    diff = opened[l] != opened[0]
+    rem = M
+    extra = cint(0)
+    while rem > 1:
+        diff_buf.assign(diff)
+        if rem % 2:
+            extra += diff_buf[rem - 1]
+        h = rem // 2
+        diff = diff_buf.get_vector(0, h) + diff_buf.get_vector(h, h)
+        rem = h
+    runtime_error_if(diff + extra != 0, 'party %s disagrees on public input', l)
+
+c1 = from_affine(public.get_vector(0, N), public.get_vector(N, N), cint(1, size=N))
+c3 = from_affine(public.get_vector(2 * N, N), public.get_vector(3 * N, N), cint(1, size=N))
+pk_x = public.get_vector(4 * N, PARTIES)
+pk_y = public.get_vector(4 * N + PARTIES, PARTIES)
+
+# 1. Verify every party's key-share bits and s_l * G = pk_l BEFORE decrypting
+#    any CFT. Shared public multiples of G across all parties, tree-summed.
+G_pt = from_affine(cint(C['G'][0]), cint(C['G'][1]), cint(1))
+g_terms = [[] for _ in range(PARTIES)]
+Q_g = G_pt
+for k in range(L // 4):
+    mults_g = [IDENTITY, Q_g]
+    for _ in range(2, 16):
+        mults_g.append(add(mults_g[-1], Q_g))
+    for l in range(PARTIES):
+        sel = window4_selectors(
+            key_bits[l][4 * k],
+            key_bits[l][4 * k + 1],
+            key_bits[l][4 * k + 2],
+            key_bits[l][4 * k + 3],
+        )
+        T = tuple(
+            sum(sel[m] * mults_g[m][coord] for m in range(16))
+            for coord in range(COORDS)
+        )
+        g_terms[l].append(T)
+    if 4 * (k + 1) < L:
+        Q_g = add(mults_g[15], Q_g)
+g_acc = [tree_add(g_terms[l]) for l in range(PARTIES)]
+
+verdict = sint(0)
+for l in range(PARTIES):
+    b = key_bits[l]
+    verdict += sint.dot_product(sint.get_random(size=L), b * (b - 1))
+    X, Y, Z = to_proj(g_acc[l])
+    verdict += sint.get_random() * (X - pk_x[l] * Z)
+    verdict += sint.get_random() * (Y - pk_y[l] * Z)
+verdict = verdict.reveal()
+check()
+runtime_error_if(verdict != 0, 'key-share verification failed')
+print_ln('verified=1')
+
+# 2. Sum the verified key-share bit vectors ONCE into s = sum_l s_l, then
+#    compute P_i = C3_i - s * C1_i = ID_i in a single 4-bit-window scalar
+#    multiplication across all N CFTs.
+sum_bits = [key_bits[0][k] for k in range(L)]
+for l in range(1, PARTIES):
+    sum_bits = add_bit_vectors(sum_bits, [key_bits[l][k] for k in range(L)])
+
+s_c1 = scalar_mul_public_bases(c1, sum_bits)
+ids = to_proj(add(c3, neg(s_c1)))
+id_arrays = tuple(sint.Array(N) for _ in range(3))
+for arr, coord in zip(id_arrays, ids):
+    arr.assign(coord)
+
+# 3. Pairwise equality and row sums.
+counts = sint.Array(N)
+counts.assign_all(1)
+
+if PAIRS > 0:
+    def row_start(i):
+        return i * (N - 1) - i * (i - 1) // 2
+
+    left = tuple(sint.Array(PAIRS) for _ in range(3))
+    right = tuple(sint.Array(PAIRS) for _ in range(3))
+    for i in range(N - 1):
+        n_i = N - 1 - i
+        for c in range(3):
+            left[c].assign(id_arrays[c][i].expand_to_vector(n_i), base=row_start(i))
+            right[c].assign(id_arrays[c].get_vector(i + 1, n_i), base=row_start(i))
+    Xi, Yi, Zi = (a.get_vector() for a in left)
+    Xj, Yj, Zj = (a.get_vector() for a in right)
+    r = sint.get_random().reveal()
+    equal = sint.Array(PAIRS)
+    equal.assign(is_zero((Xi * Zj - Xj * Zi) + r * (Yi * Zj - Yj * Zi)))
+
+    scratch = sint.Array(N)
+
+    def block_sum(arr, base, n):
+        """The sum of arr[base : base + n], by halving: O(log n) instructions."""
+        v = arr.get_vector(base, n)
+        extra = sint(0)
+        while n > 1:
+            scratch.assign(v)
+            if n % 2:
+                extra += scratch[n - 1]
+            h = n // 2
+            v = scratch.get_vector(0, h) + scratch.get_vector(h, h)
+            n = h
+        return v + extra
+
+    for i in range(N - 1):
+        n_i = N - 1 - i
+        block = equal.get_vector(row_start(i), n_i)
+        counts.assign(counts.get_vector(i + 1, n_i) + block, base=i + 1)
+        counts[i] = counts[i] + block_sum(equal, row_start(i), n_i)
+
+
+def threshold_polynomial(n, tau, p):
+    """Coefficients c_0..c_{n-1} (mod p) of the polynomial f of degree < n with
+    f(v) = [v >= tau] for v = 1..n: Lagrange interpolation, O(n^2)."""
+    xs = list(range(1, n + 1))
+    master = [1]  # prod (x - x_j), lowest degree first
+    for xj in xs:
+        nxt = [0] * (len(master) + 1)
+        for d, c in enumerate(master):
+            nxt[d] = (nxt[d] - xj * c) % p
+            nxt[d + 1] = (nxt[d + 1] + c) % p
+        master = nxt
+    coef = [0] * n
+    for xi in xs:
+        if xi < tau:
+            continue
+        quot = [0] * n
+        carry = 0
+        for d in range(n, 0, -1):
+            carry = (master[d] + carry * xi) % p if d < n else master[d]
+            quot[d - 1] = carry
+        denom = 1
+        for xj in xs:
+            if xj != xi:
+                denom = denom * (xi - xj) % p
+        w = pow(denom, p - 2, p)
+        for d in range(n):
+            coef[d] = (coef[d] + w * quot[d]) % p
+    return coef
+
+
+# 4. [count >= tau] as a public polynomial in count (every count is in 1..N).
+coef = threshold_polynomial(N, TAU, P)
+cnt = counts.get_vector()
+power = cnt
+bits = coef[0] + coef[1] * cnt if N > 1 else sint(coef[0], size=N)
+for d in range(2, N):
+    power = power * cnt
+    bits = bits + coef[d] * power
+
+bits = bits.reveal()
+check()
+for i in range(N):
+    print_ln("row_%s=%s", i, bits[i])

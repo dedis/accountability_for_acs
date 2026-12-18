@@ -1,0 +1,242 @@
+# pet_predicate_shared.mpc
+#
+# The plaintext-equivalence predicate (sec:mpc-matrix), with the PET partial
+# decryptions combined inside the MPC: the joint point M' = c'_3 - sum_l D_l
+# is never opened, so no party learns whether two CFTs encrypt the same ID.
+# Only the per-CFT bits [count_i >= tau] are revealed.
+#
+# Compile (prime passed to the party binary via -P <p>, or via compile.py -P <p>):
+#   Baby Jubjub (base field = BN254 scalar field):
+#     ./compile.py pet_predicate_shared <N> <tau> <parties> babyjubjub
+#     ./mascot-party.x -P 21888242871839275222246405745257275088548364400416034343698204186575808495617 ...
+#   P-256:
+#     ./compile.py pet_predicate_shared <N> <tau> <parties> p256
+#     ./mascot-party.x -P 115792089210356248762697446949407573530086143415290314195533631308867097853951 ...
+#
+# Inputs of every party l, per pair (i, j) with i < j in row-major order,
+# all vectors of N(N-1)/2 elements, affine coordinates:
+#   c'_3.x, c'_3.y  (public: its own copy of the blinded ciphertext difference)
+#   D_l.x, D_l.y    (private: its partial decryption s_l * c'_1)
+#
+# Before computing anything, the MPC opens the copies of c'_3 and aborts
+# unless they agree, and checks that every D_l satisfies the curve equation
+# (one secret random linear combination of the residues, opened + MAC checked).
+#
+# Per pair, the MPC computes M' = c'_3 + sum_l (-D_l) in projective
+# coordinates with a complete addition formula, and tests [M' = O] using
+# Fermat's Little Theorem [v = 0] = 1 - v^(p-1) with 4-bit sliding-window
+# exponentiation (on Baby Jubjub, testing X + r*(Y - Z) = 0 with a secret
+# random r halves the exponentiations, error <= 1/p).
+
+from Compiler.types import sint, cint
+from Compiler.library import print_ln, runtime_error_if
+from Compiler.instructions import check
+
+N = int(program.args[1])
+TAU = int(program.args[2])
+PARTIES = int(program.args[3])
+CURVE = program.args[4] if len(program.args) > 4 else 'babyjubjub'
+PAIRS = N * (N - 1) // 2
+
+PRIMES = {
+    'babyjubjub': 21888242871839275222246405745257275088548364400416034343698204186575808495617,
+    'p256': 2**256 - 2**224 + 2**192 + 2**96 - 1,
+}
+assert CURVE in PRIMES, 'curve must be babyjubjub or p256'
+P = PRIMES[CURVE]
+assert program.prime is None or program.prime == P, 'compile with -P %d for %s' % (P, CURVE)
+
+
+# Baby Jubjub: a x^2 + y^2 = 1 + d x^2 y^2.
+BJJ_A = 168700
+BJJ_D = 168696
+
+
+def edwards_add(X1, Y1, T1, Z1, x2, y2):
+    """Baby Jubjub: (X1 : Y1 : T1 : Z1) + (x2, y2, x2*y2, 1), complete mixed
+    extended twisted Edwards addition (add-2008-hwcd, 8 mults, 2 rounds)."""
+    A = X1 * x2
+    B = Y1 * y2
+    C = BJJ_D * (T1 * (x2 * y2))
+    D = Z1
+    E = (X1 + Y1) * (x2 + y2) - A - B
+    F = D - C
+    G = D + C
+    H = B - BJJ_A * A
+    return E * F, G * H, E * H, F * G
+
+
+# P-256: y^2 = x^3 - 3x + b.
+P256_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b
+
+
+def weierstrass_add(X, Y, Z, x2, y2):
+    """P-256 (a = -3): (X : Y : Z) + (x2, y2), complete mixed addition of
+    Renes, Costello and Batina (2016), Algorithm 6."""
+    b = P256_B
+    xx = X * x2
+    yy = Y * y2
+    xy = (X + Y) * (x2 + y2) - (xx + yy)
+    yz = y2 * Z + Y
+    xz = x2 * Z + X
+    bz3 = 3 * (xz - b * Z)
+    yy_m = yy - bz3
+    yy_p = yy + bz3
+    z3 = 3 * Z
+    bxz3 = 3 * (b * xz - (z3 + xx))
+    xx3 = 3 * xx - z3
+    return (yy_p * xy - yz * bxz3,
+            yy_p * yy_m + xx3 * bxz3,
+            yy_m * yz + xy * xx3)
+
+
+def is_zero(v):
+    """[v = 0] = 1 - v^(p-1), using 4-bit sliding-window exponentiation."""
+    v2 = v * v
+    odd = {1: v}
+    for k in range(3, 16, 2):
+        odd[k] = odd[k - 2] * v2
+    bits = bin(P - 1)[2:]
+    i = 0
+    result = None
+    while i < len(bits):
+        if bits[i] == '0':
+            result = result * result
+            i += 1
+        else:
+            j = min(i + 4, len(bits))
+            while bits[j - 1] == '0':
+                j -= 1
+            val = int(bits[i:j], 2)
+            if result is None:
+                result = odd[val]
+            else:
+                for _ in range(j - i):
+                    result = result * result
+                result = result * odd[val]
+            i = j
+    return 1 - result
+
+
+def curve_residue(x, y):
+    """0 iff the affine point (x, y) is on the curve."""
+    xx = x * x
+    yy = y * y
+    if CURVE == 'babyjubjub':
+        return BJJ_A * xx + yy - 1 - BJJ_D * (xx * yy)
+    return yy - (xx * x - 3 * x + P256_B)
+
+
+counts = sint.Array(N)
+counts.assign_all(1)
+
+if PAIRS > 0:
+    # Inputs. Party l's stdin: its copy of c'_3 (x of every pair, then y),
+    # then its partial (x of every pair, then y).
+    copies = [sint.get_input_from(l, size=2 * PAIRS) for l in range(PARTIES)]
+    partials = [(sint.get_input_from(l, size=PAIRS), sint.get_input_from(l, size=PAIRS))
+                for l in range(PARTIES)]
+
+    # c'_3 is public: open every party's copy and abort on any disagreement.
+    opened = [c.reveal() for c in copies]
+    public = cint.Array(2 * PAIRS)
+    public.assign(opened[0])
+    diff_buf = cint.Array(2 * PAIRS)
+    for l in range(1, PARTIES):
+        diff = opened[l] != opened[0]
+        rem = 2 * PAIRS
+        extra = cint(0)
+        while rem > 1:
+            diff_buf.assign(diff)
+            if rem % 2:
+                extra += diff_buf[rem - 1]
+            h = rem // 2
+            diff = diff_buf.get_vector(0, h) + diff_buf.get_vector(h, h)
+            rem = h
+        runtime_error_if(diff + extra != 0, 'party %s disagrees on public input', l)
+
+    # Every partial is a point of the curve. One opened value, 0 iff all are
+    # (up to probability 1/p).
+    verdict = sint(0)
+    for dx, dy in partials:
+        verdict += sint.dot_product(sint.get_random(size=PAIRS), curve_residue(dx, dy))
+    verdict = verdict.reveal()
+    check()
+    runtime_error_if(verdict != 0, 'a partial is not a point of the curve')
+    print_ln('inputs_ok=1')
+
+    pub_x = public.get_vector(0, PAIRS)
+    pub_y = public.get_vector(PAIRS, PAIRS)
+    if CURVE == 'babyjubjub':
+        X = sint(pub_x)
+        Y = sint(pub_y)
+        T = sint(pub_x * pub_y)
+        Z = sint(1, size=PAIRS)
+        for dx, dy in partials:
+            X, Y, T, Z = edwards_add(X, Y, T, Z, -dx, dy)
+        # Random linear combination of X and (Y - Z) with a fresh public challenge
+        # opened after all inputs are committed: 0 iff X = 0 and Y = Z (error <= PAIRS/p).
+        r = sint.get_random().reveal()
+        equal = is_zero(X + r * (Y - Z))
+    else:
+        X = sint(pub_x)
+        Y = sint(pub_y)
+        Z = sint(1, size=PAIRS)
+        for dx, dy in partials:
+            X, Y, Z = weierstrass_add(X, Y, Z, dx, -dy)
+        equal = is_zero(Z)
+
+    # Row sums of the symmetric equality matrix with ones on the diagonal.
+    k = 0
+    for i in range(N):
+        for j in range(i + 1, N):
+            b = equal[k]
+            counts[i] += b
+            counts[j] += b
+            k += 1
+
+
+def threshold_polynomial(n, tau, p):
+    """Coefficients c_0..c_{n-1} (mod p) of the polynomial f of degree < n with
+    f(v) = [v >= tau] for v = 1..n: Lagrange interpolation, O(n^2)."""
+    xs = list(range(1, n + 1))
+    master = [1]  # prod (x - x_j), lowest degree first
+    for xj in xs:
+        nxt = [0] * (len(master) + 1)
+        for d, c in enumerate(master):
+            nxt[d] = (nxt[d] - xj * c) % p
+            nxt[d + 1] = (nxt[d + 1] + c) % p
+        master = nxt
+    coef = [0] * n
+    for xi in xs:
+        if xi < tau:
+            continue
+        # master / (x - xi) by synthetic division.
+        quot = [0] * n
+        carry = 0
+        for d in range(n, 0, -1):
+            carry = (master[d] + carry * xi) % p if d < n else master[d]
+            quot[d - 1] = carry
+        denom = 1
+        for xj in xs:
+            if xj != xi:
+                denom = denom * (xi - xj) % p
+        w = pow(denom, p - 2, p)
+        for d in range(n):
+            coef[d] = (coef[d] + w * quot[d]) % p
+    return coef
+
+
+# [count >= tau] as a public polynomial in count: every count is in 1..N.
+coef = threshold_polynomial(N, TAU, P)
+c = counts.get_vector()
+power = c
+bits = coef[0] + coef[1] * c if N > 1 else sint(coef[0], size=N)
+for d in range(2, N):
+    power = power * c
+    bits = bits + coef[d] * power
+
+bits = bits.reveal()
+check()
+for i in range(N):
+    print_ln("row_%s=%s", i, bits[i])

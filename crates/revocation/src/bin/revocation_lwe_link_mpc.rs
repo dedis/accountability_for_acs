@@ -1,23 +1,26 @@
 //! Post-quantum link-then-decrypt in MP-SPDZ (`pq` feature): the police, the
 //! judge and the NGO compute their Module-LWE decryption shares of every CFT
 //! and feed them to `mpc/lwe_link_decrypt.mpc` over stdin pipes. The MPC
-//! combines shares in secret-shared arithmetic, counts pairwise ID matches,
-//! and reveals only the `ID || r2` messages of CFTs occurring at least `tau`
-//! times. Non-recurring CFTs output zero words and remain hidden.
+//! combines shares in secret-shared binary arithmetic, counts pairwise ID
+//! matches, and reveals only the `ID || r2` messages of CFTs occurring at
+//! least `tau` times. Non-recurring CFTs output zero words and remain hidden.
 //!
 //! Every party must agree on the revealed predicates and messages. Every
 //! opened recurring CFT is admitted in `lwe_cft::OpeningLog`, checked against
 //! its public binding `h = SHAKE256(ID || r2)` and registry membership, and
 //! verified against native `lwe::combine`.
 //!
-//! Needs `MP_SPDZ_PATH` (an MP-SPDZ install with `shamir-party.x` and the
-//! party certificates of `Scripts/setup-ssl.sh 3`).
+//! Needs `MP_SPDZ_PATH` (an MP-SPDZ install with `mascot-party.x` or
+//! `shamir-party.x` and the party certificates of `Scripts/setup-ssl.sh 3`).
+//! Protocol: `--protocol mascot|shamir` (or `MP_SPDZ_PROTOCOL`, default
+//! `mascot`).
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{ensure, Context as _, Result};
+use clap::Parser;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 
@@ -28,10 +31,11 @@ use revocation::env;
 use revocation::lwe_cft::{
     self, Authorities, Batch, Id, Selected, ID_BYTES, JUDGE, MSG_WORDS, NGO, POLICE,
 };
-use revocation::mpc_runner::{self, opt_str};
+use revocation::mpc_runner::{self, opt_str, Protocol};
 use revocation::paths;
 
 const MPC_PROGRAM: &str = "lwe_link_decrypt";
+const COMPILE_FLAGS: &[&str] = &["-B", "25"];
 
 const CSV_HEADERS: [&str; 20] = [
     "ts",
@@ -59,11 +63,20 @@ const CSV_HEADERS: [&str; 20] = [
 // Party p of the MPC is authority p.
 const _: () = assert!(POLICE == 0 && JUDGE == 1 && NGO == 2);
 
+#[derive(Parser)]
+struct Args {
+    /// MP-SPDZ protocol: mascot (dishonest majority, malicious with abort) or
+    /// shamir (honest majority, semi-honest).
+    #[arg(long, value_enum, env = "MP_SPDZ_PROTOCOL", default_value_t = Protocol::Mascot)]
+    protocol: Protocol,
+}
+
 struct Scenario {
     iter: usize,
     num_cfts: usize,
     recurring_pct: f64,
     tau_override: Option<usize>,
+    protocol: Protocol,
     spdz_path: PathBuf,
     mpc_src: PathBuf,
     csv_path: PathBuf,
@@ -89,6 +102,7 @@ fn run_once(s: &Scenario, rng: &mut StdRng) -> Result<()> {
         &s.mpc_src,
         MPC_PROGRAM,
         &[s.num_cfts.to_string(), tau.to_string()],
+        COMPILE_FLAGS,
     )?;
 
     let inputs = vec![
@@ -97,7 +111,7 @@ fn run_once(s: &Scenario, rng: &mut StdRng) -> Result<()> {
         lwe_cft::format_shares(&ngo),
     ];
     let mpc_start = Instant::now();
-    let output = mpc_runner::run(&s.spdz_path, &full_name, inputs)?;
+    let output = mpc_runner::run_with(&s.spdz_path, s.protocol, &full_name, inputs, None)?;
     let mpc_wall_ms = time::elapsed_ms(mpc_start);
 
     let stats =
@@ -171,9 +185,10 @@ fn run_once(s: &Scenario, rng: &mut StdRng) -> Result<()> {
     }
 
     println!(
-        "n={} tau={}: MPC {mpc_wall_ms:.0} ms; flagged {flagged}/{}, {} unique IDs",
+        "n={} tau={} ({}): MPC {mpc_wall_ms:.0} ms; flagged {flagged}/{}, {} unique IDs",
         s.num_cfts,
         tau,
+        s.protocol.name(),
         s.num_cfts,
         revealed.len()
     );
@@ -208,6 +223,7 @@ fn run_once(s: &Scenario, rng: &mut StdRng) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    let args = Args::parse();
     let sizes = mpc_runner::parse_sizes(2)?;
     let iterations = env::usize_or("CFT_BENCH_ITERS", 1)?;
     let recurring_pct = env::var("CFT_RECURRING_PCT")
@@ -231,7 +247,11 @@ fn main() -> Result<()> {
         || bench_core::paths::work(paths::STACK).join("out/mpc/lwe_link_decrypt.csv"),
         PathBuf::from,
     );
-    println!("C4 signature: {}", lwe_cft::C4_NAME);
+    println!(
+        "C4 signature: {}, protocol: {}",
+        lwe_cft::C4_NAME,
+        args.protocol.name()
+    );
 
     let mut rng = StdRng::from_entropy();
     for iter in 1..=iterations {
@@ -242,6 +262,7 @@ fn main() -> Result<()> {
                     num_cfts,
                     recurring_pct,
                     tau_override,
+                    protocol: args.protocol,
                     spdz_path: spdz_path.clone(),
                     mpc_src: paths::mpc().join(format!("{MPC_PROGRAM}.mpc")),
                     csv_path: csv_path.clone(),
@@ -252,4 +273,49 @@ fn main() -> Result<()> {
     }
     println!("rows appended to {}", csv_path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spdz_with(protocol: Protocol) -> Option<PathBuf> {
+        let spdz = env::var("MP_SPDZ_PATH").map(PathBuf::from)?;
+        spdz.join(protocol.binary()).exists().then_some(spdz)
+    }
+
+    #[test]
+    fn mpc_links_and_decrypts_under_mascot_and_shamir() {
+        let mpc_src = paths::mpc().join(format!("{MPC_PROGRAM}.mpc"));
+        let tmp_dir = std::env::temp_dir().join("revocation_lwe_link_mpc_test");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        for protocol in [Protocol::Mascot, Protocol::Shamir] {
+            let Some(spdz) = spdz_with(protocol) else {
+                eprintln!(
+                    "skipping {} test (MP_SPDZ_PATH unset or binary missing)",
+                    protocol.name()
+                );
+                continue;
+            };
+            let mut rng = StdRng::seed_from_u64(202);
+            let csv_path = tmp_dir.join(format!("{}.csv", protocol.name()));
+            let _ = std::fs::remove_file(&csv_path);
+            run_once(
+                &Scenario {
+                    iter: 1,
+                    num_cfts: 5,
+                    recurring_pct: 0.4,
+                    tau_override: Some(2),
+                    protocol,
+                    spdz_path: spdz,
+                    mpc_src: mpc_src.clone(),
+                    csv_path: csv_path.clone(),
+                },
+                &mut rng,
+            )
+            .unwrap();
+            let _ = std::fs::remove_file(&csv_path);
+        }
+    }
 }

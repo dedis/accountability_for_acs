@@ -1,22 +1,27 @@
 # lwe_link_decrypt.mpc
 #
-# Compile: ./compile.py lwe_link_decrypt <N> <TAU>
+# Compile: ./compile.py -B 25 lwe_link_decrypt <N> <TAU>
 #
 # Post-quantum link-then-decrypt (crates/revocation/src/lwe_cft.rs) over
-# Module-LWE decryption shares from the three authorities in O(1) MPC rounds:
-#   1. Vectorized combination of all N * 768 share coefficients (d0 + d1 + d2
-#      mod Q) and rounding to secret bits (ID || r2), without revealing any bit.
-#   2. Local packing of each 512-bit ID into 22 chunks of up to 24 bits and
-#      single-round vectorized pairwise equality across all N*(N-1)/2 pairs.
-#   3. Vectorized threshold test keep[i] = (count[i] >= TAU) and single-round
-#      masked reveal of 24 * 32-bit words keep[i] * word[i][k]. Non-recurring
-#      CFTs print zero words so their ID and r2 stay hidden.
+# Module-LWE decryption shares from the three authorities in a pure binary MPC
+# circuit (mascot-party.x Tinier/OT or shamir-party.x):
+#   1. SIMD decryption of all N * 768 share coefficients (d0 + d1 + d2 mod Q)
+#      to secret bits (ID || r2). Every party enters 23 unsigned bits per
+#      coefficient; two-step reduction mod Q is exact for all x in [0, 4*Q),
+#      preventing overflow attacks.
+#   2. Vectorized pairwise 512-bit ID equality across all N*(N-1)/2 pairs via
+#      XNOR + 9-level balanced AND tree (511 AND gates per pair).
+#   3. Balanced binary adder tree per row to count matches, constant threshold
+#      test keep[i] = (count[i] >= TAU), and masked reveal of 24 unsigned
+#      32-bit words (keep[i] & bit). Non-recurring CFTs print zero words.
+#   4. MAC verification (check()) runs before any output is printed.
 #
 # Inputs: party p (0 police, 1 judge, 2 NGO) gives, for each CFT in order,
 # its 768 share coefficients in [0, Q), slot by slot.
 
-from Compiler.types import sint, cint
-from Compiler.library import print_ln, for_range
+from Compiler.GC.types import sbits, sbitvec
+from Compiler.library import print_ln
+from Compiler.instructions import check
 
 N = int(program.args[1])
 TAU = int(program.args[2])
@@ -25,101 +30,200 @@ LO = Q // 4
 HI = Q - Q // 4
 COEFFS = 768
 ID_BITS = 512
-CHUNK_BITS = 24
-CHUNKS = (ID_BITS + CHUNK_BITS - 1) // CHUNK_BITS  # 22 chunks (21*24 + 8 = 512)
-WORDS = COEFFS // 32  # 24 words of 32 bits
+WORDS = COEFFS // 32
 PAIRS = N * (N - 1) // 2
 
-# Every compared value lies in (-2^24, 3q) with 3q < 2^25: 27-bit signed
-# comparisons hold all differences with full headroom.
-program.set_bit_length(27)
 
-# 1. Decrypt all N CFTs in one parallel vector batch.
+def add_const(bits, c, nbits):
+    """Add nbits-bit public constant c to unsigned secret bit list `bits`."""
+    out = [None] * nbits
+    carry = None
+    for i in range(nbits):
+        ci = (c >> i) & 1
+        xi = bits[i]
+        if carry is None:
+            if ci == 0:
+                out[i] = xi
+                carry = None
+            else:
+                out[i] = ~xi
+                carry = xi
+        else:
+            if ci == 0:
+                out[i] = xi ^ carry
+                carry = xi & carry
+            else:
+                out[i] = ~(xi ^ carry)
+                carry = xi ^ ((~xi) & carry)
+    return out, carry
+
+
+def sub_const(bits, c, nbits):
+    """Compute bits - c mod 2^nbits and return (diff_bits, ge) with ge = [bits >= c]."""
+    return add_const(bits, (1 << nbits) - c, nbits)
+
+
+def gt_const(bits, c, nbits):
+    """Return secret bit [bits > c] for unsigned nbits-bit `bits`."""
+    _, carry = add_const(bits, (1 << nbits) - 1 - c, nbits)
+    return carry
+
+
+def lt_const(bits, c, nbits):
+    """Return secret bit [bits < c] for unsigned nbits-bit `bits`."""
+    _, ge = sub_const(bits, c, nbits)
+    return ~ge
+
+
+def decrypt_coeffs(a, b, c):
+    """Given three 23-bit-plane lists (each plane an sbits of length M),
+    return the secret bit-plane [(a + b + c) mod Q in (LO, HI)]."""
+    csa_s = [None] * 23
+    csa_c = [None] * 23
+    for k in range(23):
+        ab = a[k] ^ b[k]
+        csa_s[k] = ab ^ c[k]
+        csa_c[k] = a[k] ^ (ab & (a[k] ^ c[k]))
+
+    x = [None] * 25
+    x[0] = csa_s[0]
+    carry = None
+    for k in range(1, 23):
+        u = csa_s[k]
+        v = csa_c[k - 1]
+        if carry is None:
+            x[k] = u ^ v
+            carry = u & v
+        else:
+            uv = u ^ v
+            x[k] = uv ^ carry
+            carry = u ^ (uv & (u ^ carry))
+    x[23] = csa_c[22] ^ carry
+    x[24] = csa_c[22] & carry
+
+    d2, ge2 = sub_const(x, 2 * Q, 25)
+    w1 = [x[k] ^ (ge2 & (x[k] ^ d2[k])) for k in range(24)]
+
+    d1, ge1 = sub_const(w1, Q, 24)
+    w = [w1[k] ^ (ge1 & (w1[k] ^ d1[k])) for k in range(23)]
+
+    return gt_const(w, LO, 23) & lt_const(w, HI, 23)
+
+
+def add_unsigned(a, b):
+    """Add two equal-length unsigned secret bit lists, returning a list one bit wider."""
+    n = len(a)
+    out = [None] * (n + 1)
+    carry = None
+    for k in range(n):
+        u, v = a[k], b[k]
+        if carry is None:
+            out[k] = u ^ v
+            carry = u & v
+        else:
+            uv = u ^ v
+            out[k] = uv ^ carry
+            carry = u ^ (uv & (u ^ carry))
+    out[n] = carry
+    return out
+
+
+def sum_bit_planes(planes):
+    """Sum a non-empty list of 1-bit SIMD planes into an unsigned binary counter
+    using a balanced tree of adders."""
+    terms = [[p] for p in planes]
+    zero_n = None
+    while len(terms) > 1:
+        nxt = []
+        for idx in range(0, len(terms), 2):
+            if idx + 1 < len(terms):
+                a, b = terms[idx], terms[idx + 1]
+                # Pad shorter operand if odd carry-over from previous level.
+                if len(a) != len(b):
+                    if zero_n is None:
+                        zero_n = sbits.get_type(a[0].n)(0)
+                    while len(a) < len(b):
+                        a = a + [zero_n]
+                    while len(b) < len(a):
+                        b = b + [zero_n]
+                nxt.append(add_unsigned(a, b))
+            else:
+                nxt.append(terms[idx])
+        terms = nxt
+    return terms[0]
+
+
+# 1. Decrypt all N CFTs in one SIMD binary pass.
+sb23 = sbitvec.get_type(23)
 total_coeffs = N * COEFFS
-x = sint.get_input_from(0, size=total_coeffs)
-x = x + sint.get_input_from(1, size=total_coeffs)
-x = x + sint.get_input_from(2, size=total_coeffs)
-w = x - (x >= Q) * Q - (x >= 2 * Q) * Q
+a = list(sb23.get_input_from(0, size=total_coeffs).v)
+b = list(sb23.get_input_from(1, size=total_coeffs).v)
+c = list(sb23.get_input_from(2, size=total_coeffs).v)
 
-bits = sint.Matrix(N, COEFFS)
-bits.assign_vector((w > LO) * (w < HI))
+all_bits = decrypt_coeffs(a, b, c)
+elems = sbitvec.from_vec([all_bits]).elements()
+rows = [elems[i * COEFFS : (i + 1) * COEFFS] for i in range(N)]
 
-# 2. Pack IDs (22 chunks) and messages (24 words) with pure local linear ops.
-id_chunks = sint.Matrix(N, CHUNKS)
-msg_words = sint.Matrix(N, WORDS)
+# 2. Pairwise 512-bit ID equality across all PAIRS in 9 SIMD AND rounds.
+if TAU <= 1:
+    keep_elems = [sbits.get_type(1)(1) for _ in range(N)]
+elif TAU > N or PAIRS == 0:
+    keep_elems = [sbits.get_type(1)(0) for _ in range(N)]
+else:
+    pair_idx = []
+    for i in range(N):
+        for j in range(i + 1, N):
+            pair_idx.append((i, j))
 
+    # Build 512 bit-planes of width PAIRS: same[bit] = ~(row[i][bit] ^ row[j][bit]).
+    same = []
+    for bit in range(ID_BITS):
+        left_plane = sbits.bit_compose([rows[i][bit] for i, _ in pair_idx])
+        right_plane = sbits.bit_compose([rows[j][bit] for _, j in pair_idx])
+        same.append(~(left_plane ^ right_plane))
 
-@for_range(N)
-def _(i):
-    for c in range(CHUNKS):
-        start = c * CHUNK_BITS
-        width = min(CHUNK_BITS, ID_BITS - start)
-        id_chunks[i][c] = sum(bits[i][start + t] * (1 << t) for t in range(width))
-    for k in range(WORDS):
-        msg_words[i][k] = sum(bits[i][32 * k + t] * (1 << t) for t in range(32))
+    # Balanced AND tree over 512 bit-planes -> 1 plane of width PAIRS.
+    layer = same
+    while len(layer) > 1:
+        nxt = [layer[k] & layer[k + 1] for k in range(0, len(layer) - 1, 2)]
+        if len(layer) % 2:
+            nxt.append(layer[-1])
+        layer = nxt
+    pair_eq_elems = sbitvec.from_vec([layer[0]]).elements()
 
+    # Build N x (N - 1) off-diagonal equality matrix: row i's other-match bits.
+    other = [[] for _ in range(N)]
+    for p, (i, j) in enumerate(pair_idx):
+        eq = pair_eq_elems[p]
+        other[i].append(eq)
+        other[j].append(eq)
 
-# 3. Pairwise ID equality across all PAIRS in two vectorized rounds.
-counts = sint.Array(N)
-counts.assign_all(1)
+    # 3. Vectorized per-row match counts: N-wide SIMD planes for columns 0..N-2.
+    col_planes = [sbits.bit_compose([other[i][col] for i in range(N)]) for col in range(N - 1)]
+    other_count = sum_bit_planes(col_planes)
+    # Row i matches at least TAU times iff 1 + other_count[i] >= TAU,
+    # i.e. other_count[i] >= TAU - 1 (since TAU >= 2, TAU - 1 >= 1).
+    _, keep_plane = sub_const(other_count, TAU - 1, len(other_count))
+    keep_elems = sbitvec.from_vec([keep_plane]).elements()
 
-if PAIRS > 0:
-    left = sint.Matrix(PAIRS, CHUNKS)
-    right = sint.Matrix(PAIRS, CHUNKS)
+# 4. Masked reveal: multiply each CFT's 768 bits by keep[i] in one SIMD AND.
+keep_expanded = sbits.bit_compose([keep_elems[i] for i in range(N) for _ in range(COEFFS)])
+masked_bits = all_bits & keep_expanded
+masked_elems = sbitvec.from_vec([masked_bits]).elements()
 
-    @for_range(N)
-    def _(i):
-        base = i * (2 * N - i - 1) // 2
+zero_bit = sbits.get_type(1)(0)
+keep_rev = [keep_elems[i].reveal() for i in range(N)]
+words_rev = [
+    [
+        sbits.bit_compose(
+            masked_elems[i * COEFFS + 32 * k : i * COEFFS + 32 * k + 32] + [zero_bit]
+        ).reveal()
+        for k in range(WORDS)
+    ]
+    for i in range(N)
+]
+check()
 
-        @for_range(i + 1, N)
-        def _(j):
-            p = base + (j - i - 1)
-            left[p].assign_vector(id_chunks[i].get_vector())
-            right[p].assign_vector(id_chunks[j].get_vector())
-
-    eq_mat = sint.Matrix(PAIRS, CHUNKS)
-    eq_mat.assign_vector((left.get_vector() - right.get_vector()) == 0)
-
-    chunk_sums = sint.Array(PAIRS)
-
-    @for_range(PAIRS)
-    def _(p):
-        chunk_sums[p] = sum(eq_mat[p][c] for c in range(CHUNKS))
-
-    pair_eq = sint.Array(PAIRS)
-    pair_eq.assign_vector(chunk_sums.get_vector() == CHUNKS)
-
-    @for_range(N)
-    def _(i):
-        base = i * (2 * N - i - 1) // 2
-
-        @for_range(i + 1, N)
-        def _(j):
-            eq = pair_eq[base + (j - i - 1)]
-            counts[i] = counts[i] + eq
-            counts[j] = counts[j] + eq
-
-# 4. Vectorized threshold test and masked reveal.
-keep = sint.Array(N)
-keep.assign_vector(counts.get_vector() >= TAU)
-
-keep_rep = sint.Matrix(N, WORDS)
-
-
-@for_range(N)
-def _(i):
-    keep_rep[i].assign_all(keep[i])
-
-
-keep_c = cint.Array(N)
-keep_c.assign_vector(keep.get_vector().reveal())
-
-masked = cint.Matrix(N, WORDS)
-masked.assign_vector((msg_words.get_vector() * keep_rep.get_vector()).reveal())
-
-
-@for_range(N)
-def _(i):
-    print_ln('row_%s=%s', i, keep_c[i])
-    words = [masked[i][k] for k in range(WORDS)]
-    print_ln('cft_%s=' + ','.join(['%s'] * WORDS), i, *words)
+for i in range(N):
+    print_ln('row_%s=%s', i, keep_rev[i])
+    print_ln('cft_%s=' + ','.join(['%s'] * WORDS), i, *words_rev[i])
